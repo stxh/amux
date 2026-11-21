@@ -30,8 +30,9 @@ pub fn terminal_canvas_view(redraw_counter: u64) -> impl WidgetView<App> + use<>
         let mut painter = Painter::new(scene);
 
         // 填充背景
+        let ch = crate::theme::chrome();
         let bg_rect = available_size.to_rect();
-        painter.fill(&bg_rect, Color::from_rgba8(0x1e, 0x1e, 0x2e, 0xff)).draw();
+        painter.fill(&bg_rect, ch.crust).draw();
 
         // 获取当前激活的 group 和 tab
         let Some(group) = state.groups.get(state.active_group_index) else {
@@ -43,7 +44,7 @@ pub fn terminal_canvas_view(redraw_counter: u64) -> impl WidgetView<App> + use<>
 
         // 获取文本渲染上下文
         let (fcx, lcx) = ctx.text_contexts();
-        crate::terminal_render::ensure_symbol_font(fcx);
+        crate::terminal_render::ensure_bundled_fonts(fcx);
 
         // Dynamically measure monospace cell dimensions from font metrics.
         // The same probes the renderer uses, read from its cache: building a
@@ -113,6 +114,19 @@ pub fn terminal_canvas_view(redraw_counter: u64) -> impl WidgetView<App> + use<>
                     scrollbars.push(scrollbar);
                 }
 
+                // Ctrl+hover link feedback: underline the link's cells on top
+                // of the grid, so it is obvious what a Ctrl+Click will open.
+                if let Some(link) = &state.hover_link {
+                    if link.pane_id == *pane_id && link.row >= 0 {
+                        let x0 = rect.x + link.start_col as f64 * cell_w;
+                        let x1 = rect.x + (link.end_col + 1) as f64 * cell_w;
+                        let y1 = rect.y + (link.row as f64 + 1.0) * cell_h - 2.0;
+                        let y0 = y1 - 2.0;
+                        let underline = xilem::masonry::kurbo::Rect::new(x0, y0, x1, y1);
+                        painter.fill(&underline, ch.accent).draw();
+                    }
+                }
+
                 // Draw floating close button overlay on hover (only if split pane count > 1)
                 let pane_count = layouts.len();
                 if pane_count > 1 {
@@ -131,7 +145,7 @@ pub fn terminal_canvas_view(redraw_counter: u64) -> impl WidgetView<App> + use<>
                         // Draw close button circle
                         let circle_center = xilem::masonry::kurbo::Point::new(rect.x + rect.width - 16.0, rect.y + 16.0);
                         let circle = xilem::masonry::kurbo::Circle::new(circle_center, 12.0);
-                        painter.fill(&circle, Color::from_rgba8(235, 78, 78, 255)).draw(); // vibrant red
+                        painter.fill(&circle, ch.danger).draw();
 
                         // Draw '✕' lines
                         let stroke = xilem::masonry::kurbo::Stroke::new(2.0);
@@ -163,11 +177,7 @@ pub fn terminal_canvas_view(redraw_counter: u64) -> impl WidgetView<App> + use<>
                 split.handle.y + split.handle.h,
             );
             let hovered = hover.map_or(false, |pos| split.contains(pos.0, pos.1));
-            let fill = if hovered {
-                Color::from_rgba8(245, 194, 96, 255)
-            } else {
-                Color::from_rgba8(120, 120, 150, 255)
-            };
+            let fill = if hovered { ch.accent } else { ch.surface1 };
             painter.fill(&rect, fill).draw();
         }
 
@@ -178,6 +188,28 @@ pub fn terminal_canvas_view(redraw_counter: u64) -> impl WidgetView<App> + use<>
         // 系统设置面板（模态，绘制在最上层）
         if state.show_settings {
             crate::terminal_render::render_settings_overlay(
+                &mut painter,
+                state,
+                xilem::masonry::kurbo::Size::new(available_size.width, available_size.height),
+                fcx,
+                lcx,
+            );
+        }
+
+        // 命令面板（模态，绘制在最上层）
+        if state.show_command || state.show_command_help || state.show_command_version {
+            crate::terminal_render::render_command_overlay(
+                &mut painter,
+                state,
+                xilem::masonry::kurbo::Size::new(available_size.width, available_size.height),
+                fcx,
+                lcx,
+            );
+        }
+
+        // SSH 主机管理（模态，绘制在最上层）
+        if state.show_ssh {
+            crate::terminal_render::render_ssh_overlay(
                 &mut painter,
                 state,
                 xilem::masonry::kurbo::Size::new(available_size.width, available_size.height),

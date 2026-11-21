@@ -46,20 +46,37 @@ real metrics.
   wide (CJK) cells, grapheme clusters, up to 10 000 lines of scrollback
 - Mouse reporting (DEC 1000/1002/1003) forwarded to the hosted app; local
   word/line selection and copy-on-select otherwise (hold Shift to override)
+- Ctrl+Click opens hyperlinks in the browser — both OSC 8 links set by the
+  hosted app and plain-text URLs (`http://`, `https://`, `www.`, `mailto:`,
+  `file://`); holding Ctrl underlines the link and shows a hand cursor. Only
+  browser schemes are accepted, so output cannot launch arbitrary protocol
+  handlers
 - Draggable scrollbar with paging, wheel scroll, and edge auto-scroll while
   selecting past the top/bottom row
 - Mouse is captured at the OS level, so a drag keeps tracking outside the window
 - Box-drawing characters are stretched to the cell height, so borders stay
   contiguous even when CJK fonts make rows taller
-- Bundled Symbols Nerd Font Mono so powerline/Nerd icons render
-- Desktop notifications for OSC 9 / 777 / 99 notifications
+- JetBrains Mono bundled as the default terminal face (Regular + Bold, SIL OFL),
+  with Symbols Nerd Font Mono bundled so powerline/Nerd icons render
+- Any installed monospace family can be picked instead: the font page lists the
+  families whose basic Latin really is fixed pitch, each drawn in its own face
+- Desktop notifications for iTerm2 OSC 9, urxvt OSC 777 and kitty OSC 99
+  notifications; ConEmu OSC 9 control codes (progress bar, tab title, cwd, …)
+  are recognised and never surface as a toast
 
 **App**
 - `amux <path>` opens a shell in that directory; with `single_instance = true`
   a second `amux` forwards its path to the running window as a new tab and exits
-- Settings overlay (gear, or `Ctrl+,`): font size, sidebars, single-instance mode
-- Window size, position and font size are persisted on exit
-- Catppuccin Mocha theme, rounded DWM window corners on Windows 11
+- Settings overlay (gear, or `Ctrl+,`): font size, terminal font, colour scheme,
+  GPU backend, shell (cmd / PowerShell / PowerShell Core / Git Bash), sidebars,
+  single-instance mode
+- Slash commands in the terminal: `/help`, `/version`, `/ssh <host>`, `/new`
+  (`/` at a bare prompt, or `Ctrl+/`)
+- Window size, position, font and scheme are persisted on exit
+- Colour schemes (`Vercel 黑` by default, plus Catppuccin, Tokyo Night, Dracula,
+  Nord, Gruvbox, One, Solarized, Monokai and GitHub in dark and light variants):
+  one pick drives the engine's ANSI palette, the default foreground/background/
+  cursor and every panel, border, selection and scrollbar it is drawn on
 
 ## Keyboard shortcuts
 
@@ -71,6 +88,7 @@ real metrics.
 | `Ctrl+B`, `d` / `"` | Split pane right |
 | `Ctrl+B`, `n` / `p` | Focus next / previous pane |
 | `Ctrl+B`, `x` | Close pane |
+| `Ctrl+B`, `r` | Reloaded: back to live prompt |
 | `Ctrl+B`, `t` / `w` | New tab / close tab |
 | `Ctrl+B`, `b` | Toggle left sidebar |
 | `Ctrl+B`, `g` | Next group |
@@ -96,17 +114,81 @@ Direct hotkeys (no prefix):
 | `Ctrl+Alt+B` | Toggle right (monitor) sidebar |
 | `Ctrl+,` / `Ctrl+Shift+,` | Settings / open config dir |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Font size +1 / −1 / reset |
+| `Ctrl+V` / right-click | Paste (also inside mouse-tracking TUIs) |
+| `Ctrl+Click` | Open a link (OSC 8 or plain-text URL) in the browser |
 | `Shift+PgUp` / `Shift+PgDn` | Scroll one page |
 | any key while settings is open | Close the settings overlay |
 | `Esc` / `Enter` in the close-workspace dialog | Cancel / confirm the close |
 
+## Slash commands
+
+Typing `/` at a bare prompt (or `Ctrl+/` anywhere) opens a command palette over
+the terminal. The query filters the list as you type; `↑`/`↓` move the
+selection, `Enter` runs the highlighted command, `Esc` closes the palette.
+
+| Command | Action |
+|---|---|
+| `/help` | Shortcut reference panel |
+| `/version` | amux version and engine details |
+| `/ssh` | SSH host manager (groups, credentials, import) |
+| `/ssh <host>` | Connect straight to a saved path, or `user@host[:port]` |
+| `/new` | New tab in the active workspace |
+
+The `/help` and `/version` panels are read-only; any key closes them. The
+palette never reaches the shell, so a command half-typed inside it cannot run.
+
+### SSH hosts
+
+`/ssh` opens a manager for saved hosts. Hosts live in a filesystem-like tree:
+`work/prod/db1` sits in the `work/prod` group, and groups can nest. The tree is
+stored in `%APPDATA%/amux/ssh.toml` (`~/.config/amux/ssh.toml` elsewhere).
+
+| Key | Action |
+|---|---|
+| `↑` / `↓` | Move through the hosts |
+| typing | Filter the tree (matches any part of the path) |
+| `Enter` | Connect in a new tab |
+| `Ctrl+N` | New host: name, address, port, user and private key in one form |
+| `Ctrl+E` | Edit the selected host's address/port/user/key (the name stays fixed) |
+| `Ctrl+K` | In the host form: pick a private key found in `~/.ssh` |
+| `Ctrl+P` | Store that host's password or key passphrase (encrypted) |
+| `Ctrl+Shift+P` | Forget that host's stored secret |
+| `Ctrl+D` | Delete the host (press twice to confirm) |
+| `Ctrl+I` | Import `~/.ssh/config` under `imported/` |
+| `Esc` | Close the manager, or leave the current form |
+
+Passwords and key passphrases are sealed with AES-256-GCM under a key derived
+from a master password with Argon2id; the master password is asked for the
+first time a secret is saved and again after a restart. The fingerprint/host
+key check is still ssh's own, so a new host asks for confirmation as usual.
+When a password is stored and the vault is open, amux answers ssh's password or
+key-passphrase prompt once, without echoing it.
+
+A host may pin a port (`-p`), a user (`-l`) and a private key (`-i`). A pinned
+key is used exclusively (`IdentitiesOnly=yes`), so it wins over whatever the
+agent holds; leaving the key empty keeps ssh's normal agent/default-key
+behaviour, and leaving the port empty uses ssh's default (22, or the `Port` in
+`~/.ssh/config`). The form expands `~/` (and `~\` on Windows) when checking the
+key, accepts a `.pub` path as shorthand for its private sibling, and refuses to
+save a key that does not exist.
+
+Import reads `Host` blocks (aliases, `HostName`, `User`, `Port`,
+`IdentityFile`), skips wildcard patterns, strips quotes from values, and never
+overwrites an existing path, so importing twice is safe.
+
 ## Configuration
 
 `%APPDATA%/amux/config.toml` on Windows
-(`~/.config/amux/config.toml` elsewhere). Created with defaults on first run.
+(`~/.config/amux/config.toml` on Linux, `~/Library/Application Support/amux/config.toml`
+on macOS). Created with defaults on first run. `Ctrl+,` opens the settings
+overlay; `Ctrl+Shift+,` reveals the file in the file manager.
 
 ```toml
 font_size = 18.0
+font = "JetBrains Mono"        # any family the font page lists
+theme = "vercel"               # any name from the theme page
+shell = "cmd"                  # cmd | powershell | pwsh | git-bash
+wgpu_backend = "auto"           # auto | dx12 | gl | vulkan
 
 [window]
 width = 1200.0
@@ -116,6 +198,18 @@ maximized = false
 
 single_instance = false
 ```
+
+Changes made in the UI (font family, font size, colour scheme, GPU backend,
+shell, single-instance toggle) are written immediately, and the window geometry
+is written again when the app closes, so a crash or a forced kill cannot undo a
+setting.
+
+Saves are atomic: the new contents go to a temporary file which is then renamed
+over `config.toml`, and the previous file is kept as `config.toml.bak`. If
+`config.toml` is ever truncated or corrupted, amux logs the parse error, starts
+with the built-in defaults, and leaves the file untouched so it can be fixed by
+hand or restored from `config.toml.bak`. Keys this version does not recognise
+are preserved when the file is rewritten (comments are not).
 
 ## Architecture
 
@@ -134,6 +228,8 @@ src/
   tab.rs / group.rs    tab and workspace containers
   single_instance.rs   named-mutex discovery + path forwarding
   proc_cwd.rs          live cwd of the shell process (PEB read on Windows)
+  theme.rs             colour schemes: ANSI sets, generated 256 palette, derived chrome
+  fonts.rs             monospace family discovery and the active family
   config.rs            TOML config
 ```
 
@@ -235,6 +331,26 @@ machine.
 Compiling the engine's C shim needs the MSVC environment, so run cargo from a
 Developer Command Prompt (`vcvars64.bat`); otherwise `cc-rs` fails looking for
 `windows.h`.
+
+### GPU backends on Windows
+
+Xilem normally enables D3D12, Vulkan and OpenGL together. Some display drivers
+only implement one of them correctly, and a broken one can abort the process
+before the window appears ("Rust cannot catch foreign exceptions", or a panic
+in `wgpu-hal`'s `dx12/adapter.rs`). The `wgpu_backend` key in `config.toml`
+picks the backend:
+
+- `"auto"` (default) — probe D3D12 at startup and fall back to OpenGL when the
+  driver cannot create a device.
+- `"dx12"`, `"gl"`, `"vulkan"` — pin that backend and skip the probe.
+
+The same choice is available as **GPU 后端** in the settings overlay
+(`Ctrl+,` → GPU 后端); it is saved immediately and takes effect on the next
+launch. For a driver like Intel HD 520 `21.20.16.5174`, where D3D12 panics and
+Vulkan aborts, set `wgpu_backend = "gl"`. The `WGPU_BACKEND` environment
+variable still overrides the configuration for one-off tests. The OpenGL
+backend needs `vendor/vello`'s serial shader initialisation; see
+`vendor/vello/PATCH.md`.
 
 ## Credits
 

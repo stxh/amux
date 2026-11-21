@@ -7,7 +7,7 @@ A cross-platform terminal multiplexer combining the Ghostty terminal engine (lib
 - **Type**: Desktop application (terminal emulator/multiplexer)
 - **Language**: Rust
 - **Framework**: Xilem + Masonry (canvas) + Vello
-- **Version**: 0.6.0
+- **Version**: 0.8.0
 
 ## Key Dependencies
 
@@ -16,6 +16,7 @@ A cross-platform terminal multiplexer combining the Ghostty terminal engine (lib
 | `libghostty-vt` | Terminal emulation (ANSI parsing, scrollback, selection, colors) |
 | `xilem` / `xilem_masonry` | Declarative view tree, widgets, canvas |
 | `portable-pty` | PTY management |
+| `wgpu` / `pollster` | Backend probing before Xilem starts (`src/gpu.rs`) |
 | `parley` / `peniko` | Text layout and color, through masonry |
 
 ## Build & Run
@@ -31,17 +32,47 @@ First build of `libghostty-vt-sys` clones the pinned Ghostty commit and compiles
 
 Building `libghostty-vt-sys` needs the MSVC environment: run cargo from a Developer Command Prompt (`call vcvars64.bat`), otherwise `cc-rs` fails with "cannot open windows.h".
 
+## GPU backend selection (Windows)
+
+Xilem asks wgpu for `Backends::default()`, which enables D3D12, Vulkan and
+OpenGL at once. A display driver that implements one of them badly can abort
+the process before the first frame:
+
+- D3D12 adapter enumeration panics inside `wgpu-hal` (`unreachable!()` in
+  `dx12/adapter.rs`) when a driver answers the shader-model query with a model
+  it did not advertise; older Intel drivers (e.g. HD 520 21.20.16.5174) do that.
+- Creating the Vulkan instance can raise a foreign SEH exception, which Rust
+  cannot catch, so the process dies with "Rust cannot catch foreign exceptions".
+
+`src/gpu.rs` selects the backend in this order: `WGPU_BACKEND` from the
+environment (testing escape hatch), then `wgpu_backend` from `config.toml`
+(`auto`, `dx12`, `gl` or `vulkan`), then probing. `auto` probes D3D12 with a
+throw-away wgpu instance; if D3D12 can create a device it sets
+`WGPU_BACKEND=dx12` so Vulkan is never initialised, and if the probe fails or
+panics it sets `WGPU_BACKEND=gl`. Pinning a backend (`wgpu_backend = "gl"`)
+skips the probe; `Ctrl+,` → GPU 后端 saves that choice from the settings
+overlay, and it takes effect on the next launch.
+
+`vendor/vello` is Vello 0.8.0 with Windows shader initialisation serialised to
+one thread: wgpu's WGL backend holds the GL context while compiling a pipeline
+and panics when another thread waits more than a second, which the OpenGL
+fallback hits on slow drivers. See `vendor/vello/PATCH.md` for the patch and
+when it can be removed (then also drop `[patch.crates-io]` from `Cargo.toml`).
+
 ## Architecture
 
 - `src/main.rs` - `app_logic` (view tree + redraw task), Win32 helpers, single-instance wiring
+- `src/gpu.rs` - Windows wgpu backend probe: D3D12 if it works, otherwise OpenGL
 - `src/app.rs` - Global state: groups → tabs → pane trees; all event handling
 - `src/terminal.rs` - Ghostty engine + PTY (reader/writer threads, selection, mouse reports)
 - `src/terminal_render.rs` - Render snapshot → scene (the hot path, see below)
 - `src/terminal_view.rs` - Canvas widget: pane layout, hover, resize queueing, frame profile
 - `src/terminal_keyboard.rs` - Masonry widgets: keyboard capture, focusless buttons
+- `src/links.rs` - Hyperlink detection: OSC 8 URIs and plain-text URLs, scheme allow-list
 - `src/keyboard.rs` - Direct hotkey table + key→ANSI encoding
 - `src/pane_tree.rs`, `src/tab.rs`, `src/group.rs` - Layout and containers
 - `src/single_instance.rs` - Discovery file + path forwarding
+- `src/shell.rs` - Interactive shell choices (cmd / PowerShell / PowerShell Core / Git Bash / bash / zsh / fish)
 - `src/config.rs` - TOML config (`%APPDATA%/amux/config.toml`)
 
 ## Keyboard Shortcuts
@@ -61,6 +92,7 @@ Building `libghostty-vt-sys` needs the MSVC environment: run cargo from a Develo
 | Ctrl+D / Ctrl+Shift+D | Split right / split down |
 | Ctrl+Alt+arrows | Focus pane directionally |
 | Ctrl+K | Back to live prompt |
+| Ctrl+Click | Open an OSC 8 or plain-text link in the browser |
 | Ctrl+N | New workspace |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Font size +1 / −1 / reset |
 | Ctrl+, / Ctrl+Shift+, | Settings / open config dir |
@@ -111,4 +143,6 @@ glyph pass, and cells/glyphs/runs.
   pointer, `set_ratio` applies the drag)
 - The Ghostty engine is `!Send`: the UI thread owns it via `RefCell`; PTY reader threads only push byte chunks over a channel which the UI thread feeds via `vt_write`
 - On Windows a broken ConPTY read is not treated as shell exit; only `child.wait()` flags it, and an abnormal exit prints a notice instead of closing the pane
-- Config (font size, window geometry, single-instance) is saved on exit
+- Config (font size, window geometry, GPU backend, single-instance) is written through `Config::save` on every settings change and again on exit, atomically (temp file + rename, previous file kept as `config.toml.bak`); unknown keys are preserved
+- The settings overlay (`Ctrl+,`) also picks the shell new panes spawn with (`config.toml`'s `shell`), and `/` at a bare prompt (or `Ctrl+/`) opens the slash-command palette: `/help`, `/version`, `/ssh <host>`, `/new`
+- `/ssh` opens a manager for saved hosts (filesystem-like groups stored in `%APPDATA%/amux/ssh.toml`); the host form stores address, port, user and a private key (`-i` with `IdentitiesOnly=yes`), `Ctrl+K` picks a key from `~/.ssh`, passwords/key passphrases are sealed with Argon2id + AES-256-GCM under a master password (`src/vault.rs`), and `~/.ssh/config` can be imported
