@@ -121,17 +121,20 @@ pub enum HostField {
     Port,
     /// Login user.
     User,
+    /// Login password (stored in the vault).
+    Password,
     /// Private key (`-i`).
     Key,
 }
 
 impl HostField {
     /// Every field in tab order.
-    pub const ALL: [HostField; 5] = [
+    pub const ALL: [HostField; 6] = [
         HostField::Path,
         HostField::Host,
         HostField::Port,
         HostField::User,
+        HostField::Password,
         HostField::Key,
     ];
 
@@ -141,7 +144,8 @@ impl HostField {
             HostField::Host => 1,
             HostField::Port => 2,
             HostField::User => 3,
-            HostField::Key => 4,
+            HostField::Password => 4,
+            HostField::Key => 5,
         }
     }
 
@@ -151,6 +155,7 @@ impl HostField {
             HostField::Host => "主机",
             HostField::Port => "端口",
             HostField::User => "用户",
+            HostField::Password => "密码",
             HostField::Key => "私钥",
         }
     }
@@ -161,6 +166,7 @@ impl HostField {
             HostField::Host => "10.0.0.5 或 example.com",
             HostField::Port => "22（留空使用 ssh 默认）",
             HostField::User => "root（留空使用当前用户）",
+            HostField::Password => "留空则不存密码，改用私钥或交互输入",
             HostField::Key => "~/.ssh/id_ed25519（留空使用 agent/默认密钥）",
         }
     }
@@ -173,6 +179,7 @@ pub struct HostValues {
     pub host: String,
     pub port: u16,
     pub user: String,
+    pub password: Option<String>,
     pub key_path: String,
 }
 
@@ -183,6 +190,7 @@ pub struct HostForm {
     pub host: String,
     pub port: String,
     pub user: String,
+    pub password: String,
     pub key_path: String,
     /// Path being edited; `None` while creating a host, which also makes the
     /// name field editable. Renaming a stored host is delete + add, so an edit
@@ -214,6 +222,8 @@ impl HostForm {
                 host.port.to_string()
             },
             user: host.user.clone(),
+            // The sealed password is never shown; type a new one to replace it.
+            password: String::new(),
             key_path: host.key_path.clone(),
             editing: Some(host.path.clone()),
             focus: HostField::Host.index(),
@@ -234,10 +244,10 @@ impl HostForm {
             HostField::Host => &mut self.host,
             HostField::Port => &mut self.port,
             HostField::User => &mut self.user,
+            HostField::Password => &mut self.password,
             HostField::Key => &mut self.key_path,
         }
     }
-
     /// The text of one field.
     pub fn field(&self, field: HostField) -> &str {
         match field {
@@ -245,6 +255,7 @@ impl HostForm {
             HostField::Host => &self.host,
             HostField::Port => &self.port,
             HostField::User => &self.user,
+            HostField::Password => &self.password,
             HostField::Key => &self.key_path,
         }
     }
@@ -283,7 +294,10 @@ impl HostForm {
                 if field == HostField::Port && !ch.is_ascii_digit() {
                     return false;
                 }
-                if field != HostField::Key && ch.is_whitespace() {
+                if field != HostField::Key
+                    && field != HostField::Password
+                    && ch.is_whitespace()
+                {
                     return false;
                 }
                 true
@@ -438,12 +452,18 @@ impl HostForm {
         if user.chars().any(char::is_whitespace) {
             return Err("用户名不能包含空格".to_string());
         }
+        let password = if self.password.is_empty() {
+            None
+        } else {
+            Some(self.password.clone())
+        };
         let key_path = normalize_key_path(&self.key_path)?;
         Ok(HostValues {
             path,
             host,
             port,
             user,
+            password,
             key_path,
         })
     }
@@ -863,9 +883,12 @@ impl SshStore {
             text.push(':');
             text.push_str(&host.port.to_string());
         }
-        if let Some(key) = host.key_name() {
+        if host.has_key() {
+            let key_name = host.key_name().unwrap_or("密钥".to_string());
             text.push_str("  🔑 ");
-            text.push_str(&key);
+            text.push_str(&key_name);
+        } else if host.secret.is_some() {
+            text.push_str("  🔒");
         }
         text
     }

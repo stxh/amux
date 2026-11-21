@@ -3266,7 +3266,9 @@ pub fn render_ssh_overlay(
 
             let value = form.field(*field);
             let editable = form.is_editable(*field);
-            // Keep the hint visible while focused by leaving room for the caret.
+            // A password is shown as bullets; the key path and empty fields get
+            // a two-space pad so the caret never lands under the chip border.
+            let is_password = *field == crate::ssh::HostField::Password;
             let shown = if value.is_empty() {
                 if is_focused {
                     format!("  {}", field.placeholder())
@@ -3275,6 +3277,8 @@ pub fn render_ssh_overlay(
                 }
             } else if *field == crate::ssh::HostField::Key {
                 format!("  {}", shorten(value, 66))
+            } else if is_password {
+                format!("  {}", masked(value))
             } else {
                 value.to_string()
             };
@@ -3299,19 +3303,34 @@ pub fn render_ssh_overlay(
                 let field = *field;
                 let value = form.field(field);
                 let cursor_pos = form.cursor(field);
-                // The Key field prepends "  " in `shown`; for the caret we measure
-                // the value prefix so it sits under the visible text. `cursor_pos`
-                // is a char index; find its byte offset to slice on a boundary.
+                // Measure the same string the chip draws: for the key and
+                // password fields that is the bullets/truncated text with a
+                // two-space pad, so the caret stays under the drawn glyphs.
+                let pad_w = measure_text(fcx, lcx, "  ", 12.0, false);
+                let has_pad = field == crate::ssh::HostField::Key
+                    || field == crate::ssh::HostField::Password
+                    || value.is_empty();
                 let byte = value
                     .char_indices()
                     .nth(cursor_pos)
                     .map(|(b, _)| b)
                     .unwrap_or(value.len());
-                let prefix_width = measure_text(fcx, lcx, &value[..byte], 12.0, false);
+                let prefix = &value[..byte];
+                // For a password, every typed char shows as one bullet, so the
+                // caret width scales with the masked prefix too.
+                let prefix_text = if field == crate::ssh::HostField::Password {
+                    masked(prefix)
+                } else {
+                    prefix.to_string()
+                };
+                let prefix_width = measure_text(fcx, lcx, &prefix_text, 12.0, false);
+                let caret_x = chip.x + 8.0
+                    + if has_pad { pad_w } else { 0.0 }
+                    + prefix_width;
                 let caret = RoundedRect::new(
-                    chip.x + 8.0 + prefix_width + 2.0,
+                    caret_x,
                     chip.y + 5.0,
-                    chip.x + 8.0 + 3.0,
+                    caret_x + 3.0,
                     chip.y + CHIP_H - 2.0,
                     1.5,
                 );

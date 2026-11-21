@@ -664,6 +664,24 @@ impl App {
                             &values.user,
                             &values.key_path,
                         );
+                        // Seal the password if one was typed and the vault is open.
+                        if let Some(pw) = &values.password {
+                            match self.ssh_key.as_ref() {
+                                Some(key) => {
+                                    if let Err(e) = self.ssh_store.set_secret(&values.path, pw, key) {
+                                        self.ssh_error = Some(e);
+                                        self.redraw_counter += 1;
+                                        self.wake();
+                                        return;
+                                    }
+                                }
+                                None => {
+                                    self.ssh_error = Some(
+                                        "保险库未解锁，密码未保存（可稍后用 Ctrl+P 单独设置）".to_string()
+                                    );
+                                }
+                            }
+                        }
                         match self.ssh_store.save() {
                             Ok(()) => {
                                 let path = values.path;
