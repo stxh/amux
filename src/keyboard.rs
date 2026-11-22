@@ -7,8 +7,6 @@
 /// 4. Handle modifier keys (Ctrl, Alt, Shift)
 /// 5. Write to terminal PTY
 
-use copypasta::ClipboardProvider;
-
 use crate::app::App;
 use crate::pane_tree::SplitDirection;
 use crate::terminal::Terminal;
@@ -110,9 +108,16 @@ pub fn handle_key_input(app: &mut App, key: &str, ctrl: bool, alt: bool, shift: 
                 SshMode::KeyPicker => {}
                 _ => app.ssh_input_push(' '),
             },
-            // Ctrl+V pastes into the focused form field.
+            // Ctrl+V pastes into the focused form field or secret input.
             "v" if app.ssh_mode == SshMode::HostForm && ctrl && !alt && !shift => {
                 app.ssh_form_paste()
+            }
+            "v" if matches!(app.ssh_mode, SshMode::Password | SshMode::Unlock)
+                && ctrl
+                && !alt
+                && !shift =>
+            {
+                app.ssh_secret_paste()
             }
             // Host list commands only make sense on the tree.
             _ if app.ssh_mode == SshMode::Browse && ctrl && !alt && key == "n" => {
@@ -413,11 +418,7 @@ pub fn handle_key_input(app: &mut App, key: &str, ctrl: bool, alt: bool, shift: 
         return true;
     }
     if ctrl && !shift && !alt && key == "v" {
-        let text = app
-            .clipboard
-            .as_mut()
-            .and_then(|clip| clip.get_contents().ok())
-            .unwrap_or_default();
+        let text = app.clipboard_text().unwrap_or_default();
         if text.is_empty() {
             app.status_message = "Clipboard empty".to_string();
         } else if let Some(pane) = app.active_pane_mut() {

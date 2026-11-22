@@ -926,22 +926,44 @@ impl App {
         self.wake();
     }
 
+    /// Read the system clipboard text.
+    ///
+    /// `None` when the clipboard is empty or the read failed. The read is
+    /// wrapped in `catch_unwind`: opening a Windows clipboard held by a
+    /// stubborn provider (password managers, another app mid-operation) can
+    /// abort the process, which no error handling on the Rust side can stop.
+    pub fn clipboard_text(&mut self) -> Option<String> {
+        let clip = self.clipboard.as_mut()?;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| clip.get_contents()))
+            .ok()?
+            .ok()
+            .filter(|text| !text.is_empty())
+    }
+
     /// Paste the clipboard into the focused host-form field.
     pub fn ssh_form_paste(&mut self) {
-        let text = self
-            .clipboard
-            .as_mut()
-            .and_then(|clip| clip.get_contents().ok())
-            .unwrap_or_default();
-        if text.is_empty() {
+        let Some(text) = self.clipboard_text() else {
             self.status_message = "剪贴板为空".to_string();
             return;
-        }
+        };
         self.ssh_form.insert(&text);
         self.ssh_delete_pending = None;
         self.ssh_error = None;
         self.redraw_counter += 1;
         self.wake();
+    }
+
+    /// Paste the clipboard into the password / master-password input.
+    pub fn ssh_secret_paste(&mut self) {
+        let Some(text) = self.clipboard_text() else {
+            self.status_message = "剪贴板为空".to_string();
+            return;
+        };
+        // Newlines would submit or split a secret, so they never reach the
+        // field; the 200-char cap of `ssh_input_push` still applies.
+        for ch in text.chars().filter(|ch| !ch.is_control()) {
+            self.ssh_input_push(ch);
+        }
     }
 
 

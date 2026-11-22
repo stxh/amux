@@ -297,15 +297,15 @@ fn sidebar_item(idx: usize, text: String, is_active: bool, is_plus: bool) -> imp
     use xilem::core::MessageResult;
 
     let ch = chrome();
-    // The active workspace's icon gets a filled accent tile with light text so
-    // the current workspace is unmistakable at a glance; inactive icons are
-    // plain surface1 glyphs on a transparent tile.
+    // The active workspace's icon gets a filled chip surface with the primary
+    // text colour, one step brighter than a tab's title background so the
+    // current workspace still reads at a glance without the old accent tile.
     let bg = if is_active {
-        ch.accent
+        ch.surface2
     } else {
         TRANSPARENT
     };
-    let text_color = if is_active { ch.base } else { ch.surface1 };
+    let text_color = if is_active { ch.text } else { ch.surface1 };
     let l = label(text)
         .weight(if is_active {
             xilem::masonry::parley::style::FontWeight::BOLD
@@ -365,14 +365,12 @@ fn sidebar_item(idx: usize, text: String, is_active: bool, is_plus: bool) -> imp
 fn settings_gear_item(state: &App) -> impl WidgetView<App> + use<> {
     let ch = chrome();
     let is_open = state.show_settings;
-    // Match the active workspace icon: a filled accent tile when the settings
-    // overlay is open, so it reads as "the current slot" just like a group.
     let bg = if is_open {
-        ch.accent
+        ch.surface2
     } else {
         TRANSPARENT
     };
-    let fg = if is_open { ch.base } else { ch.surface1 };
+    let fg = if is_open { ch.text } else { ch.surface1 };
     let l = label("⚙️")
         .weight(if is_open {
             xilem::masonry::parley::style::FontWeight::BOLD
