@@ -27,7 +27,17 @@ cargo build --release
 cargo test --release        # headless renderer + single-instance tests
 ```
 
-First build of `libghostty-vt-sys` clones the pinned Ghostty commit and compiles it with Zig (needs network + Zig 0.15.2). Offline/reproducible builds: set `GHOSTTY_SOURCE_DIR` to a Ghostty source checkout (e.g. `vendor/ghostty-a887df42c56f6de86c0fe6da9c4eeca37931e083`, gitignored) and optionally `GHOSTTY_ZIG_SYSTEM_DIR` for prefetched Zig packages. `.cargo/config.toml` already sets `GHOSTTY_SOURCE_DIR` (relative) for this machine; plain `cargo build` works.
+First build of `libghostty-vt-sys` clones the pinned Ghostty commit and compiles it with Zig (needs network + Zig 0.15.2). Offline/reproducible builds: set `GHOSTTY_SOURCE_DIR` to a Ghostty source checkout (e.g. `vendor/ghostty-a887df42c56f6de86c0fe6da9c4eeca37931e083`, gitignored) and keep Zig's package cache (`~/.cache/zig/p`) populated. `.cargo/config.toml` already sets `GHOSTTY_SOURCE_DIR` (relative) for this machine; plain `cargo build` works.
+
+Seeding that Zig cache by hand, when a `build.zig.zon` dependency fails to resolve:
+`deps.files.ghostty.org` and `gitlab.freedesktop.org` download directly (`curl --http1.1`,
+no proxy) — verify the archive with `tar`, then `zig fetch <file>`. github.com-hosted
+deps (`imgui` `v1.92.5-docking`, `zigimg`, `uucode`) have to be `git clone`d at the exact
+pinned tag/commit instead, `.git` removed, and handed to `zig fetch <dir>`; the hash zig
+prints then matches the `.hash` in `build.zig.zon`. Do not route zig through the local
+HTTP proxy — it truncates HTTPS transfers and yields "invalid HTTP response:
+HttpConnectionClosing". `GHOSTTY_ZIG_SYSTEM_DIR` expects `<hash>` directories at its top
+level, so it does not accept `~/.cache/zig` as-is.
 
 Building `libghostty-vt-sys` needs the MSVC environment: run cargo from a Developer Command Prompt (`call vcvars64.bat`), otherwise `cc-rs` fails with "cannot open windows.h".
 

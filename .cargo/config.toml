@@ -3,3 +3,9 @@
 # access is unreliable in this environment). Delete this section to fall back
 # to the crate's normal git-clone fetch.
 GHOSTTY_SOURCE_DIR = { value = "vendor/ghostty-a887df42c56f6de86c0fe6da9c4eeca37931e083", relative = true }
+
+# Zig resolves build.zig.zon dependencies from its global package cache
+# (~/.cache/zig/p). Every Ghostty dependency is seeded there, so the vendored
+# build needs no network at all. Do NOT point zig at the local HTTP proxy: it
+# truncates HTTPS transfers, which is what produced the corrupt archives and the
+# "invalid HTTP response: HttpConnectionClosing" errors.
