@@ -271,6 +271,24 @@ impl AppState for App {
     }
 }
 
+/// TEMPORARY: append a line to `G:\temp\amux_debug.txt` so paste paths can be
+/// observed while the app is running (stdout is hidden behind
+/// `windows_subsystem = "windows"`).
+pub(crate) fn __debug_log(msg: &str) {
+    if std::env::var("AMUX_DEBUG_LOG").is_ok() {
+        // G:\temp may not exist yet (it is the cargo target sibling of the
+        // project); the log is not fatal if the write fails.
+        if std::fs::create_dir_all("G:\\temp").is_ok() {
+            if let Ok(mut f) =
+                std::fs::OpenOptions::new().create(true).append(true).open("G:\\temp\\amux_debug.txt")
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "{}", msg);
+            }
+        }
+    }
+}
+
 impl App {
     pub fn new(cfg: Config, working_dir: Option<std::path::PathBuf>) -> Self {
         let mut config = TerminalConfig::default();
@@ -868,12 +886,17 @@ impl App {
 
     /// Insert text at the caret of the focused host-form field. Used by IME
     /// commits (`TextCommit`) and by the app's own editing methods.
-    pub fn ssh_form_insert(&mut self, text: &str) {
-        self.ssh_form.insert(text);
+    ///
+    /// Returns `true` when anything was actually injected into the field (an
+    /// IME commit or a pasted value empty outside the field's accepted
+    /// characters is discarded silently).
+    pub fn ssh_form_insert(&mut self, text: &str) -> bool {
+        let ok = self.ssh_form.insert(text);
         self.ssh_delete_pending = None;
         self.ssh_error = None;
         self.redraw_counter += 1;
         self.wake();
+        ok
     }
 
     /// Remove the character before the caret of the focused field.
@@ -933,8 +956,17 @@ impl App {
     /// stubborn provider (password managers, another app mid-operation) can
     /// abort the process, which no error handling on the Rust side can stop.
     pub fn clipboard_text(&mut self) -> Option<String> {
-        let clip = self.clipboard.as_mut()?;
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| clip.get_contents()))
+        if self.clipboard.is_none() {
+            __debug_log("clip: none");
+            return None;
+        }
+        let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.clipboard.as_mut().unwrap().get_contents()));
+        match &text {
+            Err(_) => __debug_log("clip: panic"),
+            Ok(Err(_)) => __debug_log("clip: err"),
+            Ok(Ok(_)) => __debug_log("clip: ok"),
+        }
+        text
             .ok()?
             .ok()
             .filter(|text| !text.is_empty())
@@ -942,11 +974,17 @@ impl App {
 
     /// Paste the clipboard into the focused host-form field.
     pub fn ssh_form_paste(&mut self) {
+        __debug_log(&format!("ssh_form_paste: focus={} editing={}", self.ssh_form.focus, self.ssh_form.is_editing()));
         let Some(text) = self.clipboard_text() else {
             self.status_message = "剪贴板为空".to_string();
             return;
         };
-        self.ssh_form.insert(&text);
+        __debug_log(&format!("ssh_form_paste: {:?}", text));
+        if !self.ssh_form.insert(&text) {
+            // The focused field rejected the clipboard content.
+            self.status_message = "当前字段不接受粘贴".to_string();
+            return;
+        }
         self.ssh_delete_pending = None;
         self.ssh_error = None;
         self.redraw_counter += 1;
@@ -955,10 +993,12 @@ impl App {
 
     /// Paste the clipboard into the password / master-password input.
     pub fn ssh_secret_paste(&mut self) {
+        __debug_log(&format!("ssh_secret_paste: mode={:?}", self.ssh_mode));
         let Some(text) = self.clipboard_text() else {
             self.status_message = "剪贴板为空".to_string();
             return;
         };
+        __debug_log(&format!("ssh_secret_paste: {:?}", text));
         // Newlines would submit or split a secret, so they never reach the
         // field; the 200-char cap of `ssh_input_push` still applies.
         for ch in text.chars().filter(|ch| !ch.is_control()) {

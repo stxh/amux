@@ -280,10 +280,13 @@ impl HostForm {
     /// Insert `text` at the caret and move the caret past it. Only the
     /// character kinds a field accepts are kept (port digits, no spaces except
     /// in the key path, control characters dropped).
-    pub fn insert(&mut self, text: &str) {
+    ///
+    /// Returns `true` when anything was actually injected into the field.
+    pub fn insert(&mut self, text: &str) -> bool {
+        crate::app::__debug_log(&format!("ssh insert: focus={} accepted={:?}", self.focused().label(), text));
         let field = self.focused();
         if !self.is_editable(field) {
-            return;
+            return false;
         }
         let accepted: String = text
             .chars()
@@ -304,15 +307,18 @@ impl HostForm {
             })
             .collect();
         if accepted.is_empty() {
-            return;
+            return false;
         }
         let pos = self.cursor(field);
-        let target = self.field_mut(field);
-        let mut chars: Vec<char> = target.chars().collect();
+        let mut chars: Vec<char> = self.field(field).chars().collect();
         let space = 300usize.saturating_sub(chars.len());
         chars.splice(pos..pos, accepted.chars().take(space));
-        *target = chars.into_iter().collect();
+        let new: String = chars.into_iter().collect();
         self.cursors[field.index()] = pos + accepted.chars().count().min(space);
+        *self.field_mut(field) = new;
+        crate::app::__debug_log(&format!("ssh insert: field={} pos={} text={:?}", field.label(), pos, self.field(field)));
+        crate::app::__debug_log(&format!("ssh insert: cursors={:?}", self.cursors));
+        true
     }
 
     /// Delete the char before the caret (Backspace).
