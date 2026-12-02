@@ -2464,6 +2464,39 @@ pub enum ConfirmAction {
     Cancel,
 }
 
+/// Truncate `text` so it fits `max_width` at `size`, marking the cut with a
+/// ellipsis.
+///
+/// A line such as `Ctrl+B 前缀：c/% 下分屏 · d/"/n/p 切 pane · x 关 pane · r
+/// 回写提示` is 530-700px wide at 12px while a panel is at most 440px plus two
+/// paddings, so drawing it wide would spill the text past the box's right edge.
+///
+/// `measure_text` hits the cached overlay layouts, so repeated measuring of
+/// shrinking prefixes costs almost nothing.
+fn fit_text(
+    fcx: &mut FontContext,
+    lcx: &mut LayoutContext<BrushIndex>,
+    text: &str,
+    max_width: f64,
+    size: f32,
+    bold: bool,
+) -> String {
+    if measure_text(fcx, lcx, text, size, bold) <= max_width {
+        return text.to_string();
+    }
+    let ellipsis = "…".to_string();
+    let ellipsis_w = measure_text(fcx, lcx, &ellipsis, size, bold);
+    let target = max_width - ellipsis_w - 4.0;
+    let chars: Vec<char> = text.chars().collect();
+    let mut n = chars.len();
+    while n > 0 && measure_text(fcx, lcx, &chars[..n].iter().collect::<String>(), size, bold) > target {
+        n -= 1;
+    }
+    let mut out = chars[..n.min(chars.len())].iter().collect::<String>();
+    out.push('…');
+    out
+}
+
 /// Truncate `text` to `max` characters, marking the cut with an ellipsis.
 fn shorten(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -2902,6 +2935,11 @@ fn version_lines() -> Vec<String> {
     ]
 }
 
+/// Height of one line in the `/help` and `/version` panels.
+const INFO_ROW_H: f64 = 22.0;
+/// Width of the text lines in the `/help` and `/version` panels.
+const INFO_MAX_W: f64 = 404.0;
+
 /// Draw a read-only text panel (help / version) over the terminal area.
 fn render_command_info_panel(
     painter: &mut Painter<'_, Scene>,
@@ -2914,7 +2952,12 @@ fn render_command_info_panel(
 ) {
     let ch = chrome();
     let _hover = app.hover_pos;
-    let body_h = lines.len() as f64 * 22.0;
+    // The panel must stay inside the terminal area: the box is clipped to the
+    // viewport and every line it draws is clipped to the box, so nothing
+    // overflows either edge.
+    let max_body_h = (area.height - 16.0 - PAD * 2.0 - TITLE_H - FOOTER_H).max(0.0);
+    let visible = lines.len().min(max_body_h as usize / (INFO_ROW_H as usize)) as usize;
+    let body_h = visible as f64 * INFO_ROW_H;
     let panel_h = PAD + TITLE_H + body_h + FOOTER_H + PAD;
     let panel_w = 440.0f64.min((area.width - 16.0).max(280.0));
     let px = ((area.width - panel_w) / 2.0).max(8.0);
@@ -2930,10 +2973,25 @@ fn render_command_info_panel(
     let title_baseline = py + PAD + 17.0;
     draw_ui_text(painter, fcx, lcx, title, px + PAD, title_baseline, 15.0, ch.text, true);
 
+    // The rows of the panel are 500-700px wide at 12px but the dialog is at
+    // most 440px wide, so a line that would run past the box is shortened
+    // with an ellipsis instead.
+    let max_line_w = (panel_w - PAD * 2.0).min(INFO_MAX_W);
     let mut y = py + PAD + TITLE_H + 6.0;
-    for line in lines {
-        draw_ui_text(painter, fcx, lcx, line, px + PAD, y, 12.0, ch.text, false);
-        y += 22.0;
+    for line in lines.iter().take(visible) {
+        let fits = fit_text(fcx, lcx, line, max_line_w, 12.0, false);
+        draw_ui_text(
+            painter,
+            fcx,
+            lcx,
+            &fits,
+            px + PAD,
+            y,
+            12.0,
+            ch.text,
+            false,
+        );
+        y += INFO_ROW_H;
     }
 
     let footer_y = py + PAD + TITLE_H + body_h + FOOTER_H * 0.4;

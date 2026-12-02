@@ -16,6 +16,7 @@ use crate::terminal::Terminal;
 /// Handle a keyboard character event with modifier information
 /// This implements the comprehensive direct hotkey table (Windows Ctrl maps to Mac ⌘)
 pub fn handle_key_input(app: &mut App, key: &str, ctrl: bool, alt: bool, shift: bool) -> bool {
+    crate::app::__debug_log(&format!("KEY: {} ctrl={} alt={} shift={}", key, ctrl, alt, shift));
     // ─── Close-workspace confirmation: modal ───
     // Confirming closes a workspace and every shell in it, so the dialog
     // swallows keys: Enter confirms, Esc cancels, anything else is ignored.
@@ -61,6 +62,7 @@ pub fn handle_key_input(app: &mut App, key: &str, ctrl: bool, alt: bool, shift: 
 
     // ─── SSH manager: modal while open ───
     if app.show_ssh {
+        crate::app::__debug_log(&format!("ssh key: {} ctrl={} alt={} shift={}", key, ctrl, alt, shift));
         use crate::terminal_render::SshMode;
         match key {
             "escape" => match app.ssh_mode {
@@ -104,7 +106,7 @@ pub fn handle_key_input(app: &mut App, key: &str, ctrl: bool, alt: bool, shift: 
             },
             "delete" if app.ssh_mode == SshMode::HostForm => app.ssh_form_delete(),
             "space" | " " => match app.ssh_mode {
-                SshMode::HostForm => app.ssh_form_insert(" "),
+                SshMode::HostForm => { let _ = app.ssh_form_insert(" "); }
                 SshMode::KeyPicker => {}
                 _ => app.ssh_input_push(' '),
             },
@@ -119,6 +121,13 @@ pub fn handle_key_input(app: &mut App, key: &str, ctrl: bool, alt: bool, shift: 
             {
                 app.ssh_secret_paste()
             }
+            // Shift+Insert and Ctrl+Insert are another paste path into the
+            // focused form field or secret input.
+            "insert" => match app.ssh_mode {
+                SshMode::HostForm => app.ssh_form_paste(),
+                SshMode::Password | SshMode::Unlock => app.ssh_secret_paste(),
+                _ => {}
+            },
             // Host list commands only make sense on the tree.
             _ if app.ssh_mode == SshMode::Browse && ctrl && !alt && key == "n" => {
                 app.ssh_new_host_form()
@@ -144,7 +153,7 @@ pub fn handle_key_input(app: &mut App, key: &str, ctrl: bool, alt: bool, shift: 
             _ if !ctrl && !alt && key.chars().count() == 1 => {
                 if let Some(ch) = key.chars().next() {
                     match app.ssh_mode {
-                        SshMode::HostForm => app.ssh_form_insert(&ch.to_string()),
+                        SshMode::HostForm => { let _ = app.ssh_form_insert(&ch.to_string()); }
                         SshMode::KeyPicker => {}
                         _ => app.ssh_input_push(ch),
                     }
