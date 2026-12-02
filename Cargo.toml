@@ -1,6 +1,6 @@
 [package]
 name = "amux"
-version = "0.6.0"
+version = "0.9.0"
 edition = "2021"
 description = "A cross-platform terminal multiplexer combining the Ghostty terminal engine (libghostty-vt) with Xilem/Vello GPU-accelerated rendering"
 
@@ -24,6 +24,10 @@ fontique = "0.8"
 # Color handling
 peniko = "0.6"
 skrifa = "0.40"
+# GPU backend probing: the display driver decides which wgpu backends work, and
+# a broken one must be detected before Xilem's renderer initialises.
+wgpu = "28"
+pollster = "0.4"
 # Async runtime
 tokio = { version = "1", features = ["time", "rt"] }
 # Event handling
@@ -36,6 +40,14 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 dirs = "6"
 
+# SSH credential vault: Argon2id derives the key from the master password,
+# AES-256-GCM seals each secret. Secrets never touch the disk in plaintext.
+aes-gcm = "0.10"
+argon2 = "0.5"
+base64 = "0.22"
+getrandom = "0.2"
+zeroize = { version = "1", features = ["derive"] }
+
 # Force std feature for rustix 0.38 which rustix-openpty disables, causing
 # type mismatch between rustix::fd::OwnedFd and std::os::fd::OwnedFd.
 rustix = "0.38"
@@ -43,5 +55,9 @@ rustix = "0.38"
 [build-dependencies]
 embed-resource = "=3.0.11"
 
-
-
+[patch.crates-io]
+# Vello 0.8.0 with Windows shader initialisation serialised. wgpu's WGL
+# backend panics when two threads compile pipelines and the GL context lock
+# takes more than a second, aborting startup on slow drivers. See
+# vendor/vello/PATCH.md.
+vello = { path = "vendor/vello" }

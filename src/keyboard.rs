@@ -34,13 +34,160 @@ pub fn handle_key_input(app: &mut App, key: &str, ctrl: bool, alt: bool, shift: 
     // While it is open every key is consumed by the overlay, so nothing leaks
     // into the terminal PTY.
     if app.show_settings {
-        app.close_settings();
+        use crate::terminal_render::{SettingsAction, SettingsPage};
+        match key {
+            // A picker steps back to the rows; the rows close the overlay.
+            "escape" => {
+                if app.settings_page == SettingsPage::Main {
+                    app.close_settings();
+                } else {
+                    app.apply_settings_action(SettingsAction::Back);
+                }
+            }
+            // The wheel also scrolls a list, but a keyboard should not need it:
+            // arrows walk the rows, a page jumps between them and Enter picks.
+            "up" => app.move_picker_cursor(-1),
+            "down" => app.move_picker_cursor(1),
+            "pageup" => app.move_picker_cursor(-(crate::terminal_render::PICKER_VISIBLE as i32)),
+            "pagedown" => app.move_picker_cursor(crate::terminal_render::PICKER_VISIBLE as i32),
+            // No picker is open on the rows page, so a key that would confirm
+            // there still closes the overlay here.
+            "enter" | "return" | " " if app.picker_cursor.is_some() => app.confirm_picker(),
+            _ => app.close_settings(),
+        }
         app.redraw_counter += 1;
         return true;
     }
 
-    // ─── tmux-style prefix: next plain key is a multiplexer command ───
-    if app.prefix_mode && !ctrl && !alt {
+    // ─── SSH manager: modal while open ───
+    if app.show_ssh {
+        use crate::terminal_render::SshMode;
+        match key {
+            "escape" => match app.ssh_mode {
+                SshMode::Browse => app.close_ssh(),
+                SshMode::KeyPicker => app.ssh_key_picker_cancel(),
+                _ => app.ssh_cancel_form(),
+            },
+            "enter" | "return" => match app.ssh_mode {
+                SshMode::KeyPicker => app.ssh_pick_key(),
+                _ => app.ssh_confirm(),
+            },
+            // Tab walks the host form's fields (Shift+Tab backwards).
+            "tab" if app.ssh_mode == SshMode::HostForm && shift => app.ssh_form_focus(-1),
+            "tab" if app.ssh_mode == SshMode::HostForm => app.ssh_form_focus(1),
+            "up" => match app.ssh_mode {
+                SshMode::Browse => app.move_ssh_cursor(-1),
+                SshMode::HostForm => app.ssh_form_focus(-1),
+                SshMode::KeyPicker => app.move_ssh_key_cursor(-1),
+                _ => {}
+            },
+            "down" => match app.ssh_mode {
+                SshMode::Browse => app.move_ssh_cursor(1),
+                SshMode::HostForm => app.ssh_form_focus(1),
+                SshMode::KeyPicker => app.move_ssh_key_cursor(1),
+                _ => {}
+            },
+            "left" if app.ssh_mode == SshMode::HostForm && ctrl && !alt && !shift => {
+                app.ssh_form_cursor_word(-1)
+            }
+            "left" if app.ssh_mode == SshMode::HostForm => app.ssh_form_cursor(-1),
+            "right" if app.ssh_mode == SshMode::HostForm && ctrl && !alt && !shift => {
+                app.ssh_form_cursor_word(1)
+            }
+            "right" if app.ssh_mode == SshMode::HostForm => app.ssh_form_cursor(1),
+            "home" if app.ssh_mode == SshMode::HostForm => app.ssh_form_home(),
+            "end" if app.ssh_mode == SshMode::HostForm => app.ssh_form_end(),
+            "backspace" => match app.ssh_mode {
+                SshMode::HostForm => app.ssh_form_backspace(),
+                SshMode::KeyPicker => {}
+                _ => app.ssh_input_backspace(),
+            },
+            "delete" if app.ssh_mode == SshMode::HostForm => app.ssh_form_delete(),
+            "space" | " " => match app.ssh_mode {
+                SshMode::HostForm => app.ssh_form_insert(" "),
+                SshMode::KeyPicker => {}
+                _ => app.ssh_input_push(' '),
+            },
+            // Ctrl+V pastes into the focused form field or secret input.
+            "v" if app.ssh_mode == SshMode::HostForm && ctrl && !alt && !shift => {
+                app.ssh_form_paste()
+            }
+            "v" if matches!(app.ssh_mode, SshMode::Password | SshMode::Unlock)
+                && ctrl
+                && !alt
+                && !shift =>
+            {
+                app.ssh_secret_paste()
+            }
+            // Host list commands only make sense on the tree.
+            _ if app.ssh_mode == SshMode::Browse && ctrl && !alt && key == "n" => {
+                app.ssh_new_host_form()
+            }
+            _ if app.ssh_mode == SshMode::Browse && ctrl && !alt && key == "e" => {
+                app.ssh_edit_host_form()
+            }
+            _ if app.ssh_mode == SshMode::Browse && ctrl && shift && !alt && key == "p" => {
+                app.ssh_clear_password()
+            }
+            _ if app.ssh_mode == SshMode::Browse && ctrl && !alt && key == "d" => app.ssh_delete(),
+            _ if app.ssh_mode == SshMode::Browse && ctrl && !alt && key == "p" => {
+                app.ssh_password_form()
+            }
+            _ if app.ssh_mode == SshMode::Browse && ctrl && !alt && key == "i" => {
+                app.ssh_import_openssh()
+            }
+            // Ctrl+K calls the key picker from the form, where typing a long
+            // path by hand is the only alternative.
+            _ if app.ssh_mode == SshMode::HostForm && ctrl && !alt && key == "k" => {
+                app.ssh_open_key_picker()
+            }
+            _ if !ctrl && !alt && key.chars().count() == 1 => {
+                if let Some(ch) = key.chars().next() {
+                    match app.ssh_mode {
+                        SshMode::HostForm => app.ssh_form_insert(&ch.to_string()),
+                        SshMode::KeyPicker => {}
+                        _ => app.ssh_input_push(ch),
+                    }
+                }
+            }
+            _ => {}
+        }
+        app.redraw_counter += 1;
+        return true;
+    }
+
+    // ─── `/help` and `/version` panels: any key closes ───
+    if app.close_command_info() {
+        return true;
+    }
+
+    // ─── Command palette: modal while open ───
+    // The query is filtered live; Enter runs the highlighted row, Esc closes.
+    // Every key is consumed, so nothing leaks into the shell behind it.
+    if app.show_command {
+        match key {
+            "escape" => app.close_command(),
+            "enter" | "return" => app.run_selected_command(),
+            "up" => app.move_command_cursor(-1),
+            "down" => app.move_command_cursor(1),
+            "backspace" => app.command_backspace(),
+            "space" | " " => app.command_push(' '),
+            _ if !ctrl && !alt && key.chars().count() == 1 => {
+                if let Some(ch) = key.chars().next() {
+                    app.command_push(ch);
+                }
+            }
+            _ => {}
+        }
+        app.redraw_counter += 1;
+        return true;
+    }
+
+    // ─── tmux-style prefix: next key is a multiplexer command ───
+    // The prefix key itself is Ctrl+B and the second key is often pressed with
+    // Ctrl still held (`Ctrl+B x` closes the pane), so modifiers do not gate
+    // the dispatch: while prefix_mode is set, every key is a command.
+    if app.prefix_mode {
         app.handle_key(key);
         app.redraw_counter += 1;
         return true;
@@ -271,8 +418,11 @@ pub fn handle_key_input(app: &mut App, key: &str, ctrl: bool, alt: bool, shift: 
         return true;
     }
     if ctrl && !shift && !alt && key == "v" {
-        if let Some(pane) = app.active_pane_mut() {
-            let _ = pane.terminal.write_input(b"amux paste buffer");
+        let text = app.clipboard_text().unwrap_or_default();
+        if text.is_empty() {
+            app.status_message = "Clipboard empty".to_string();
+        } else if let Some(pane) = app.active_pane_mut() {
+            let _ = pane.terminal.paste_text(&text);
             app.status_message = "Pasted text".to_string();
             app.redraw_counter += 1;
         }
@@ -290,18 +440,21 @@ pub fn handle_key_input(app: &mut App, key: &str, ctrl: bool, alt: bool, shift: 
     if ctrl && !shift && !alt && (key == "+" || key == "=") {
         app.font_size = (app.font_size + 1.0).min(72.0);
         app.status_message = format!("Font size: {}", app.font_size);
+        app.persist_config();
         app.redraw_counter += 1;
         return true;
     }
     if ctrl && !shift && !alt && key == "-" {
         app.font_size = (app.font_size - 1.0).max(6.0);
         app.status_message = format!("Font size: {}", app.font_size);
+        app.persist_config();
         app.redraw_counter += 1;
         return true;
     }
     if ctrl && !shift && !alt && key == "0" {
         app.font_size = 18.0;
         app.status_message = "Font size: 18".to_string();
+        app.persist_config();
         app.redraw_counter += 1;
         return true;
     }
@@ -328,7 +481,23 @@ pub fn handle_key_input(app: &mut App, key: &str, ctrl: bool, alt: bool, shift: 
         return true;
     }
 
+    // A slash at a bare prompt opens the command palette instead of being
+    // typed into the shell; Ctrl+/ opens it anywhere. After Esc dismisses the
+    // palette, the next slash is typed literally so paths stay enterable.
+    if key == "/" {
+        let bare_prompt = !ctrl
+            && !alt
+            && app
+                .active_pane()
+                .map_or(false, |pane| pane.terminal.prompt_is_empty());
+        if (ctrl && !alt) || (bare_prompt && !app.command_dismissed) {
+            app.open_command();
+            return true;
+        }
+    }
+
     // Not a shortcut - forward to active terminal PTY
+    app.command_dismissed = false;
     if let Some(pane) = app.active_pane_mut() {
         send_to_terminal(&mut pane.terminal, key, ctrl, alt, shift);
         return true;

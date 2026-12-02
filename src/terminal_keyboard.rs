@@ -11,8 +11,9 @@ use xilem::masonry::core::{
     Widget, EventCtx, PropertiesMut, PropertiesRef, TextEvent, PointerEvent,
     RegisterCtx, LayoutCtx, MeasureCtx, PaintCtx, AccessCtx, ChildrenIds,
     WidgetPod, NewWidget, WidgetMut, AccessEvent, PointerScrollEvent, WidgetId, Modifiers,
+    CursorIcon, QueryCtx,
 };
-use xilem::masonry::kurbo::{Size, Axis};
+use xilem::masonry::kurbo::{Size, Axis, Point};
 use xilem::masonry::imaging::Painter;
 use accesskit::{Node, Role};
 use xilem::masonry::layout::LenReq;
@@ -21,6 +22,18 @@ use crate::app::App;
 use xilem::core::ViewPathTracker;
 
 static TERMINAL_WIDGET_ID: Mutex<Option<WidgetId>> = Mutex::new(None);
+
+/// Mirrors `App::hover_link.is_some()`.
+///
+/// `Widget::get_cursor` cannot see the app state, but the app updates this
+/// whenever the hovered link changes, so the pointer turns into a hand exactly
+/// while Ctrl is held over a link.
+static LINK_HOVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tell the terminal widget whether the pointer is over a link.
+pub fn set_link_hover(hovering: bool) {
+    LINK_HOVER.store(hovering, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// The terminal widget's id, once it has been built.
 ///
@@ -356,6 +369,15 @@ impl Widget for TerminalKeyboardWidget {
 
     fn accessibility_role(&self) -> Role {
         Role::Unknown
+    }
+
+    /// A hand over a link (Ctrl held), the usual arrow elsewhere.
+    fn get_cursor(&self, _ctx: &QueryCtx<'_>, _pos: Point) -> CursorIcon {
+        if LINK_HOVER.load(std::sync::atomic::Ordering::Relaxed) {
+            CursorIcon::Pointer
+        } else {
+            CursorIcon::Default
+        }
     }
 
     fn accessibility(

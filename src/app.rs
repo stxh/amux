@@ -40,6 +40,12 @@ pub struct App {
     pub show_right_sidebar: bool,
     /// Current mouse hover coordinates relative to the terminal view
     pub hover_pos: Option<(f64, f64)>,
+    /// Link under the pointer while Ctrl is held. Painted underlined until the
+    /// pointer leaves it or Ctrl is released; Ctrl+Click opens it.
+    pub hover_link: Option<HoverLink>,
+    /// Pane/row/cell last queried for a link, so moving inside one cell does
+    /// not re-read the terminal.
+    hover_link_cell: Option<(PaneId, i32, usize)>,
     /// Monospace font cell width measured during rendering
     pub cell_w: f64,
     /// Monospace font cell height measured during rendering
@@ -66,6 +72,21 @@ pub struct App {
     pub single_server: Option<std::sync::Arc<crate::single_instance::ServerState>>,
     /// Whether the system settings overlay is open
     pub show_settings: bool,
+    /// Which page of the settings overlay is open
+    pub settings_page: crate::terminal_render::SettingsPage,
+    /// Scroll offset (in rows) of the picker on the current settings page
+    pub picker_scroll: usize,
+    /// Row the keyboard selection rests on, once a picker has been painted and
+    /// therefore knows which entry is in use
+    pub picker_cursor: Option<usize>,
+    /// Pickable monospace families, discovered the first time the font page opens
+    pub font_choices: Vec<crate::fonts::FontChoice>,
+    /// Terminal font in use, mirrored from [`crate::fonts`]
+    pub font_name: String,
+    /// Colour scheme in use, mirrored from [`crate::theme`]
+    pub theme_name: String,
+    /// Shell id in use for fresh panes, mirrored from [`crate::shell::Shell`]
+    pub shell_id: String,
     /// Hit rects of the settings overlay controls (rebuilt on every frame)
     pub settings_items: Vec<(crate::terminal_render::SettingsAction, crate::pane_tree::Rect)>,
     /// Bounds of the settings overlay panel (None while closed)
@@ -100,6 +121,65 @@ pub struct App {
     /// Mirrors `hover_tooltip.is_some()` so the UI timer wakes the loop to
     /// expire the tooltip without waking it the rest of the time.
     pub tooltip_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the `/` command palette overlay is open.
+    pub show_command: bool,
+    /// What has been typed after the leading `/` in the command palette.
+    pub command_input: String,
+    /// Command row the keyboard cursor rests on.
+    pub command_cursor: usize,
+    /// Set when Esc dismissed the palette on this prompt line, so the next `/`
+    /// is typed into the shell instead of reopening it (a path like
+    /// `/usr/bin/env` must stay typeable).
+    pub command_dismissed: bool,
+    /// Hit rects of the command-palette rows (rebuilt every frame).
+    pub command_items: Vec<(crate::terminal_render::CommandAction, crate::pane_tree::Rect)>,
+    /// Help text panel for the `/help` command, when open.
+    pub show_command_help: bool,
+    /// Version panel for the `/version` command, when open.
+    pub show_command_version: bool,
+    /// SSH host tree, loaded from `ssh.toml` at startup.
+    pub ssh_store: crate::ssh::SshStore,
+    /// Session key for the credential vault (None while locked).
+    pub ssh_key: Option<crate::vault::VaultKey>,
+    /// Whether the SSH manager overlay is open.
+    pub show_ssh: bool,
+    /// Which sub-screen the SSH manager shows.
+    pub ssh_mode: crate::terminal_render::SshMode,
+    /// Filter text (Browse) or a secret form's input.
+    pub ssh_input: String,
+    /// The host form (new or edit).
+    pub ssh_form: crate::ssh::HostForm,
+    /// Private key candidates listed by the key picker.
+    pub ssh_keys: Vec<String>,
+    /// Row of the key picker (0 = "no explicit key").
+    pub ssh_key_cursor: usize,
+    /// Field rows of the host form painted last frame, for click hit-testing.
+    pub ssh_form_items: Vec<(usize, crate::pane_tree::Rect)>,
+    /// Rows of the key picker painted last frame, for click hit-testing.
+    pub ssh_key_items: Vec<(usize, crate::pane_tree::Rect)>,
+    /// Row the keyboard cursor rests on, an index into the visible hosts.
+    pub ssh_cursor: usize,
+    /// First visible row when the tree is longer than the panel.
+    pub ssh_scroll: usize,
+    /// Host rows painted last frame, for mouse hit-testing.
+    pub ssh_items: Vec<(String, crate::pane_tree::Rect)>,
+    /// Host scheduled for deletion (a second Ctrl+D confirms).
+    pub ssh_delete_pending: Option<String>,
+    /// Work to resume once the vault unlocks.
+    pub ssh_pending: Option<PendingSsh>,
+    /// Host a Password form is editing.
+    pub ssh_target: Option<String>,
+    /// Last error, shown inside the overlay.
+    pub ssh_error: Option<String>,
+}
+
+/// Work queued behind the vault unlock screen.
+#[derive(Clone, Debug)]
+pub enum PendingSsh {
+    /// Connect to this host as soon as the vault is open.
+    Connect(String),
+    /// Ask for this host's password as soon as the vault is open.
+    SavePassword(String),
 }
 
 /// What the activity-bar tooltip shows for one workspace.
@@ -121,6 +201,21 @@ pub struct GroupTooltip {
 /// captured pointer, the window losing focus); the timeout is the safety net
 /// that keeps a stale tooltip from sitting on top of the terminal forever.
 const TOOLTIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A link the pointer hovers with Ctrl held.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoverLink {
+    /// Pane the link lives in.
+    pub pane_id: PaneId,
+    /// Viewport row of the link.
+    pub row: i32,
+    /// First terminal column of the link.
+    pub start_col: usize,
+    /// Last terminal column of the link (inclusive).
+    pub end_col: usize,
+    /// Target Ctrl+Click opens.
+    pub url: String,
+}
 
 /// In-flight scrollbar drag.
 ///
@@ -180,6 +275,14 @@ impl App {
     pub fn new(cfg: Config, working_dir: Option<std::path::PathBuf>) -> Self {
         let mut config = TerminalConfig::default();
         config.working_dir = working_dir;
+        config.shell = crate::shell::Shell::normalized(&cfg.shell);
+        let shell_id = config.shell.id().to_string();
+
+        // The renderer and the widget tree read the style globals, so the config
+        // has to land there before the first frame — and the panes created
+        // afterwards inherit them.
+        crate::fonts::set_active(&cfg.font);
+        let theme = crate::theme::set_active(&cfg.theme);
 
         // Create first group with one tab and one pane
         let group = TerminalGroup::new(1, 1, &config);
@@ -201,6 +304,8 @@ impl App {
             show_sidebar: true,
             show_right_sidebar: false,
             hover_pos: None,
+            hover_link: None,
+            hover_link_cell: None,
             font_size: cfg.font_size,
             user_config: cfg,
             window_size: (0.0, 0.0),
@@ -214,6 +319,13 @@ impl App {
             mouse_down_btn: None,
             single_server: None,
             show_settings: false,
+            settings_page: crate::terminal_render::SettingsPage::Main,
+            picker_scroll: 0,
+            picker_cursor: None,
+            font_choices: Vec::new(),
+            font_name: crate::fonts::active(),
+            theme_name: theme.name.to_string(),
+            shell_id,
             settings_items: Vec::new(),
             settings_panel: None,
             scrollbars: Vec::new(),
@@ -228,6 +340,30 @@ impl App {
             hover_tooltip: None,
             tooltip_shown_at: None,
             tooltip_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            show_command: false,
+            command_input: String::new(),
+            command_cursor: 0,
+            command_dismissed: false,
+            command_items: Vec::new(),
+            show_command_help: false,
+            show_command_version: false,
+            ssh_store: crate::ssh::SshStore::load(),
+            ssh_key: None,
+            show_ssh: false,
+            ssh_mode: crate::terminal_render::SshMode::Browse,
+            ssh_input: String::new(),
+            ssh_form: crate::ssh::HostForm::new_host(),
+            ssh_keys: Vec::new(),
+            ssh_key_cursor: 0,
+            ssh_form_items: Vec::new(),
+            ssh_key_items: Vec::new(),
+            ssh_cursor: 0,
+            ssh_scroll: 0,
+            ssh_items: Vec::new(),
+            ssh_delete_pending: None,
+            ssh_pending: None,
+            ssh_target: None,
+            ssh_error: None,
         }
     }
 
@@ -250,6 +386,13 @@ impl App {
     /// Open or close the settings overlay (the gear button, Ctrl+, Esc).
     pub fn toggle_settings(&mut self) {
         self.show_settings = !self.show_settings;
+        if self.show_settings {
+            // Overlays are exclusive: the palette would swallow the panel's keys.
+            self.show_command = false;
+            self.show_command_help = false;
+            self.show_command_version = false;
+            self.show_ssh = false;
+        }
         self.status_message = if self.show_settings {
             "Settings".to_string()
         } else {
@@ -259,10 +402,788 @@ impl App {
         self.wake();
     }
 
+    /// Close the command palette if it is open.
+    pub fn close_command(&mut self) {
+        if self.show_command {
+            self.show_command = false;
+            self.command_input.clear();
+            self.command_cursor = 0;
+            // The user wants the prompt, not the palette: keep `/` literal
+            // until this line is typed into.
+            self.command_dismissed = true;
+            self.redraw_counter += 1;
+            self.wake();
+        }
+    }
+
+    /// Open the command palette with an empty query.
+    pub fn open_command(&mut self) {
+        // The modal overlays are exclusive: the settings panel would otherwise
+        // swallow the palette's keys.
+        self.show_settings = false;
+        self.set_tooltip(None);
+        self.show_command = true;
+        self.command_input.clear();
+        self.command_cursor = 0;
+        self.command_dismissed = false;
+        self.show_ssh = false;
+        self.status_message = "命令面板 · Esc 关闭".to_string();
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Append a character to the palette query.
+    pub fn command_push(&mut self, ch: char) {
+        if self.command_input.chars().count() >= 120 {
+            return;
+        }
+        self.command_input.push(ch);
+        // A new query picks a fresh row to run.
+        self.command_cursor = 0;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Remove the last character of the palette query.
+    pub fn command_backspace(&mut self) {
+        if self.command_input.pop().is_some() {
+            self.command_cursor = 0;
+            self.redraw_counter += 1;
+            self.wake();
+        }
+    }
+
+    /// Move the palette selection by `delta` rows.
+    pub fn move_command_cursor(&mut self, delta: i32) {
+        let len = crate::terminal_render::command_matches(&self.command_input).len();
+        if len == 0 {
+            return;
+        }
+        let next = (self.command_cursor as i32 + delta).clamp(0, len as i32 - 1) as usize;
+        if self.command_cursor != next {
+            self.command_cursor = next;
+            self.redraw_counter += 1;
+            self.wake();
+        }
+    }
+
+    /// Run the palette row the cursor rests on.
+    pub fn run_selected_command(&mut self) {
+        let matches = crate::terminal_render::command_matches(&self.command_input);
+        let Some(entry) = matches.get(self.command_cursor) else {
+            let unknown = self.command_input.trim().to_string();
+            self.status_message = format!("未知命令: /{unknown}");
+            self.redraw_counter += 1;
+            self.wake();
+            return;
+        };
+        let action = entry.action;
+        let args = crate::terminal_render::command_args(&self.command_input).to_string();
+        self.run_command(action, &args);
+    }
+
+    /// Execute one built-in slash command.
+    pub fn run_command(&mut self, action: crate::terminal_render::CommandAction, args: &str) {
+        use crate::terminal_render::CommandAction;
+        // The palette closes before the command runs; `/help` and `/version`
+        // then raise their own panel.
+        self.show_command = false;
+        self.command_input.clear();
+        self.command_cursor = 0;
+        match action {
+            CommandAction::Help => {
+                self.show_command_help = true;
+                self.status_message = "/help".to_string();
+            }
+            CommandAction::Version => {
+                self.show_command_version = true;
+                self.status_message = format!("/version {}", env!("CARGO_PKG_VERSION"));
+            }
+            CommandAction::Ssh => {
+                let target = args.trim();
+                if target.is_empty() {
+                    // Bare `/ssh` opens the saved-host manager.
+                    self.open_ssh();
+                } else if self.ssh_store.host(target).is_some() {
+                    // A saved host path connects with its stored settings.
+                    self.connect_ssh(target);
+                } else {
+                    // An ad-hoc `user@host[:port]` goes straight to ssh.
+                    let (user, host, port) = crate::ssh::parse_target(target);
+                    let mut argv = vec!["ssh".to_string()];
+                    if port != 0 {
+                        argv.push("-p".to_string());
+                        argv.push(port.to_string());
+                    }
+                    if !user.is_empty() {
+                        argv.push("-l".to_string());
+                        argv.push(user);
+                    }
+                    argv.push(host);
+                    let mut config = self.new_shell_config();
+                    config.command = Some(argv);
+                    self.add_tab_with_config(config);
+                    self.status_message = format!("/ssh {target}");
+                }
+            }
+            CommandAction::New => {
+                self.add_tab();
+                self.status_message = "/new".to_string();
+            }
+        }
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Close the `/help` / `/version` panel if one is open; report whether it was.
+    pub fn close_command_info(&mut self) -> bool {
+        if self.show_command_help || self.show_command_version {
+            self.show_command_help = false;
+            self.show_command_version = false;
+            self.redraw_counter += 1;
+            self.wake();
+            return true;
+        }
+        false
+    }
+
+    // ─── SSH manager ───
+
+    /// Open the SSH manager on the host tree.
+    pub fn open_ssh(&mut self) {
+        // The overlays are exclusive: neither the settings panel nor the
+        // command palette may swallow the manager's keys.
+        self.show_settings = false;
+        self.show_command = false;
+        self.show_command_help = false;
+        self.show_command_version = false;
+        self.set_tooltip(None);
+        self.show_ssh = true;
+        self.ssh_mode = crate::terminal_render::SshMode::Browse;
+        self.ssh_input.clear();
+        self.ssh_form = crate::ssh::HostForm::new_host();
+        self.ssh_keys.clear();
+        self.ssh_key_cursor = 0;
+        self.ssh_cursor = 0;
+        self.ssh_scroll = 0;
+        self.ssh_delete_pending = None;
+        self.ssh_error = None;
+        self.status_message = "SSH 主机".to_string();
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Close the SSH manager and forget any half-finished form.
+    pub fn close_ssh(&mut self) {
+        if self.show_ssh {
+            self.show_ssh = false;
+            self.ssh_mode = crate::terminal_render::SshMode::Browse;
+            self.ssh_input.clear();
+            self.ssh_form = crate::ssh::HostForm::new_host();
+            self.ssh_keys.clear();
+            self.ssh_key_cursor = 0;
+            self.ssh_target = None;
+            self.ssh_pending = None;
+            self.ssh_error = None;
+            self.redraw_counter += 1;
+            self.wake();
+        }
+    }
+
+    /// Hosts the manager currently lists (after filtering).
+    pub fn ssh_visible_hosts(&self) -> Vec<String> {
+        self.ssh_store.visible_hosts(&self.ssh_input)
+    }
+
+    /// Move the manager cursor by `delta` hosts.
+    pub fn move_ssh_cursor(&mut self, delta: i32) {
+        let hosts = self.ssh_visible_hosts();
+        if hosts.is_empty() {
+            return;
+        }
+        let next = (self.ssh_cursor as i32 + delta).clamp(0, hosts.len() as i32 - 1) as usize;
+        if next != self.ssh_cursor {
+            self.ssh_cursor = next;
+            self.ssh_delete_pending = None;
+            self.redraw_counter += 1;
+            self.wake();
+        }
+    }
+
+    /// Append a typed character to the manager's filter or form.
+    pub fn ssh_input_push(&mut self, ch: char) {
+        if self.ssh_input.chars().count() >= 200 {
+            return;
+        }
+        self.ssh_input.push(ch);
+        if self.ssh_mode == crate::terminal_render::SshMode::Browse {
+            self.ssh_cursor = 0;
+            self.ssh_scroll = 0;
+        }
+        self.ssh_delete_pending = None;
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    pub fn ssh_input_backspace(&mut self) {
+        if self.ssh_input.pop().is_some() {
+            if self.ssh_mode == crate::terminal_render::SshMode::Browse {
+                self.ssh_cursor = 0;
+                self.ssh_scroll = 0;
+            }
+            self.ssh_delete_pending = None;
+            self.ssh_error = None;
+            self.redraw_counter += 1;
+            self.wake();
+        }
+    }
+
+    /// Run the current screen's primary action (Enter).
+    pub fn ssh_confirm(&mut self) {
+        use crate::terminal_render::SshMode;
+        match self.ssh_mode {
+            SshMode::Browse => {
+                let hosts = self.ssh_visible_hosts();
+                match hosts.get(self.ssh_cursor).cloned() {
+                    Some(path) => self.connect_ssh(&path),
+                    None => {
+                        self.ssh_error = Some("没有可连接的主机".to_string());
+                        self.redraw_counter += 1;
+                        self.wake();
+                    }
+                }
+            }
+            SshMode::HostForm => {
+                match self.ssh_form.values() {
+                    Ok(values) => {
+                        let added = self.ssh_store.save_host(
+                            &values.path,
+                            &values.host,
+                            values.port,
+                            &values.user,
+                            &values.key_path,
+                        );
+                        // Seal the password if one was typed and the vault is open.
+                        if let Some(pw) = &values.password {
+                            match self.ssh_key.as_ref() {
+                                Some(key) => {
+                                    if let Err(e) = self.ssh_store.set_secret(&values.path, pw, key) {
+                                        self.ssh_error = Some(e);
+                                        self.redraw_counter += 1;
+                                        self.wake();
+                                        return;
+                                    }
+                                }
+                                None => {
+                                    self.ssh_error = Some(
+                                        "保险库未解锁，密码未保存（可稍后用 Ctrl+P 单独设置）".to_string()
+                                    );
+                                }
+                            }
+                        }
+                        match self.ssh_store.save() {
+                            Ok(()) => {
+                                let path = values.path;
+                                self.status_message = if added {
+                                    format!("已添加 {path}")
+                                } else {
+                                    format!("已更新 {path}")
+                                };
+                                self.ssh_mode = SshMode::Browse;
+                                self.ssh_form = crate::ssh::HostForm::new_host();
+                                self.ssh_keys.clear();
+                                self.ssh_input.clear();
+                                self.ssh_cursor = self
+                                    .ssh_visible_hosts()
+                                    .iter()
+                                    .position(|candidate| candidate == &path)
+                                    .unwrap_or(0);
+                                self.ssh_error = None;
+                            }
+                            Err(e) => self.ssh_error = Some(format!("保存失败: {e}")),
+                        }
+                    }
+                    Err(e) => self.ssh_error = Some(e),
+                }
+                self.redraw_counter += 1;
+                self.wake();
+            }
+            SshMode::KeyPicker => self.ssh_pick_key(),
+            SshMode::Password => {
+                let Some(target) = self.ssh_target.clone() else {
+                    self.ssh_mode = SshMode::Browse;
+                    return;
+                };
+                let password = std::mem::take(&mut self.ssh_input);
+                if password.is_empty() {
+                    self.ssh_error = Some("密码不能为空".to_string());
+                    self.redraw_counter += 1;
+                    self.wake();
+                    return;
+                }
+                let Some(key) = self.ssh_key.as_ref() else {
+                    // Should not happen (the form unlocks first), but never
+                    // write a secret without a key.
+                    self.ssh_error = Some("保险库未解锁".to_string());
+                    self.redraw_counter += 1;
+                    self.wake();
+                    return;
+                };
+                match self.ssh_store.set_secret(&target, &password, key) {
+                    Ok(()) => match self.ssh_store.save() {
+                        Ok(()) => {
+                            self.status_message = format!("已保存 {target} 的密码/口令");
+                            self.ssh_mode = SshMode::Browse;
+                            self.ssh_input.clear();
+                            self.ssh_target = None;
+                            self.ssh_error = None;
+                        }
+                        Err(e) => self.ssh_error = Some(format!("保存失败: {e}")),
+                    },
+                    Err(e) => self.ssh_error = Some(e),
+                }
+                self.redraw_counter += 1;
+                self.wake();
+            }
+            SshMode::Unlock => {
+                let password = std::mem::take(&mut self.ssh_input);
+                if password.is_empty() {
+                    self.ssh_error = Some("请输入主密码".to_string());
+                    self.redraw_counter += 1;
+                    self.wake();
+                    return;
+                }
+                match self.ssh_store.unlock(&password) {
+                    Ok(key) => {
+                        self.ssh_key = Some(key);
+                        let _ = self.ssh_store.save();
+                        self.ssh_mode = SshMode::Browse;
+                        self.ssh_error = None;
+                        let pending = self.ssh_pending.take();
+                        if let Some(pending) = pending {
+                            self.run_pending_ssh(pending);
+                        } else {
+                            self.status_message = "SSH 保险库已解锁".to_string();
+                        }
+                    }
+                    Err(e) => self.ssh_error = Some(e),
+                }
+                self.redraw_counter += 1;
+                self.wake();
+            }
+        }
+    }
+
+    /// Delete the selected host; the second Ctrl+D confirms.
+    pub fn ssh_delete(&mut self) {
+        let hosts = self.ssh_visible_hosts();
+        let Some(path) = hosts.get(self.ssh_cursor).cloned() else {
+            return;
+        };
+        if self.ssh_delete_pending.as_deref() != Some(path.as_str()) {
+            self.ssh_delete_pending = Some(path.clone());
+            self.status_message = format!("再按 Ctrl+D 删除 {path}");
+            self.redraw_counter += 1;
+            self.wake();
+            return;
+        }
+        self.ssh_store.remove_path(&path);
+        let _ = self.ssh_store.save();
+        self.ssh_delete_pending = None;
+        self.ssh_cursor = 0;
+        self.status_message = format!("已删除 {path}");
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Leave a form (or cancel an unlock) and return to the host tree.
+    pub fn ssh_cancel_form(&mut self) {
+        self.ssh_mode = crate::terminal_render::SshMode::Browse;
+        self.ssh_input.clear();
+        self.ssh_form = crate::ssh::HostForm::new_host();
+        self.ssh_keys.clear();
+        self.ssh_key_cursor = 0;
+        self.ssh_target = None;
+        self.ssh_pending = None;
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Forget the stored password of the selected host.
+    pub fn ssh_clear_password(&mut self) {
+        let hosts = self.ssh_visible_hosts();
+        let Some(path) = hosts.get(self.ssh_cursor).cloned() else {
+            return;
+        };
+        if !self.ssh_store.has_secret(&path) {
+            self.status_message = format!("{path} 没有保存密码/口令");
+            self.redraw_counter += 1;
+            self.wake();
+            return;
+        }
+        self.ssh_store.clear_secret(&path);
+        let _ = self.ssh_store.save();
+        self.status_message = format!("已清除 {path} 的密码/口令");
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Start the new-host form.
+    pub fn ssh_new_host_form(&mut self) {
+        self.ssh_mode = crate::terminal_render::SshMode::HostForm;
+        self.ssh_form = crate::ssh::HostForm::new_host();
+        self.ssh_input.clear();
+        self.ssh_target = None;
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Start the host form on the selected host (the name stays fixed).
+    pub fn ssh_edit_host_form(&mut self) {
+        let hosts = self.ssh_visible_hosts();
+        let Some(path) = hosts.get(self.ssh_cursor).cloned() else {
+            self.ssh_error = Some("先选择一台主机".to_string());
+            self.redraw_counter += 1;
+            self.wake();
+            return;
+        };
+        let Some(host) = self.ssh_store.host(&path).cloned() else {
+            self.ssh_error = Some(format!("没有该主机: {path}"));
+            self.redraw_counter += 1;
+            self.wake();
+            return;
+        };
+        self.ssh_mode = crate::terminal_render::SshMode::HostForm;
+        self.ssh_form = crate::ssh::HostForm::from_host(&host);
+        self.ssh_input.clear();
+        self.ssh_target = None;
+        self.ssh_error = None;
+        self.status_message = format!("编辑 {path}");
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Insert text at the caret of the focused host-form field. Used by IME
+    /// commits (`TextCommit`) and by the app's own editing methods.
+    pub fn ssh_form_insert(&mut self, text: &str) {
+        self.ssh_form.insert(text);
+        self.ssh_delete_pending = None;
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Remove the character before the caret of the focused field.
+    pub fn ssh_form_backspace(&mut self) {
+        self.ssh_form.backspace();
+        self.ssh_delete_pending = None;
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Remove the character at the caret of the focused field.
+    pub fn ssh_form_delete(&mut self) {
+        self.ssh_form.delete_forward();
+        self.ssh_delete_pending = None;
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Move the focused field's caret by `delta` chars.
+    pub fn ssh_form_cursor(&mut self, delta: i32) {
+        self.ssh_form.move_cursor(delta);
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Move the focused field's caret by `delta` words.
+    pub fn ssh_form_cursor_word(&mut self, delta: i32) {
+        self.ssh_form.move_cursor_word(delta);
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Jump the focused field's caret to its start.
+    pub fn ssh_form_home(&mut self) {
+        self.ssh_form.home();
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Jump the focused field's caret to its end.
+    pub fn ssh_form_end(&mut self) {
+        self.ssh_form.end();
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Read the system clipboard text.
+    ///
+    /// `None` when the clipboard is empty or the read failed. The read is
+    /// wrapped in `catch_unwind`: opening a Windows clipboard held by a
+    /// stubborn provider (password managers, another app mid-operation) can
+    /// abort the process, which no error handling on the Rust side can stop.
+    pub fn clipboard_text(&mut self) -> Option<String> {
+        let clip = self.clipboard.as_mut()?;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| clip.get_contents()))
+            .ok()?
+            .ok()
+            .filter(|text| !text.is_empty())
+    }
+
+    /// Paste the clipboard into the focused host-form field.
+    pub fn ssh_form_paste(&mut self) {
+        let Some(text) = self.clipboard_text() else {
+            self.status_message = "剪贴板为空".to_string();
+            return;
+        };
+        self.ssh_form.insert(&text);
+        self.ssh_delete_pending = None;
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Paste the clipboard into the password / master-password input.
+    pub fn ssh_secret_paste(&mut self) {
+        let Some(text) = self.clipboard_text() else {
+            self.status_message = "剪贴板为空".to_string();
+            return;
+        };
+        // Newlines would submit or split a secret, so they never reach the
+        // field; the 200-char cap of `ssh_input_push` still applies.
+        for ch in text.chars().filter(|ch| !ch.is_control()) {
+            self.ssh_input_push(ch);
+        }
+    }
+
+
+    /// Move the host-form focus by `delta` fields.
+    pub fn ssh_form_focus(&mut self, delta: i32) {
+        self.ssh_form.focus_next(delta);
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Focus a host-form field by index (a click on its chip).
+    pub fn ssh_form_focus_field(&mut self, index: usize) {
+        self.ssh_form.focus_field(index);
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Open the private-key picker for the host form.
+    pub fn ssh_open_key_picker(&mut self) {
+        if self.ssh_mode != crate::terminal_render::SshMode::HostForm {
+            return;
+        }
+        self.ssh_keys = crate::ssh::discover_private_keys();
+        self.ssh_key_cursor = if self.ssh_form.key_path.trim().is_empty() {
+            0
+        } else {
+            self.ssh_keys
+                .iter()
+                .position(|key| key == &self.ssh_form.key_path)
+                .map(|index| index + 1)
+                .unwrap_or(0)
+        };
+        self.ssh_mode = crate::terminal_render::SshMode::KeyPicker;
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Move the key picker cursor by `delta` rows.
+    pub fn move_ssh_key_cursor(&mut self, delta: i32) {
+        if self.ssh_keys.is_empty() {
+            return;
+        }
+        let last = self.ssh_keys.len(); // row 0 is "no explicit key"
+        let next = (self.ssh_key_cursor as i32 + delta).clamp(0, last as i32) as usize;
+        if next != self.ssh_key_cursor {
+            self.ssh_key_cursor = next;
+            self.redraw_counter += 1;
+            self.wake();
+        }
+    }
+
+    /// Apply the highlighted key and return to the host form.
+    pub fn ssh_pick_key(&mut self) {
+        let pick = if self.ssh_key_cursor == 0 {
+            String::new()
+        } else {
+            self.ssh_keys
+                .get(self.ssh_key_cursor - 1)
+                .cloned()
+                .unwrap_or_default()
+        };
+        self.ssh_form.key_path = pick;
+        self.ssh_form.sync_cursors();
+        self.ssh_form.focus_field(crate::ssh::HostField::Key.index());
+        self.ssh_mode = crate::terminal_render::SshMode::HostForm;
+        self.ssh_key_cursor = 0;
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Back out of the key picker without changing the form.
+    pub fn ssh_key_picker_cancel(&mut self) {
+        self.ssh_mode = crate::terminal_render::SshMode::HostForm;
+        self.ssh_key_cursor = 0;
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Start the password form for the selected host (unlocking first).
+    pub fn ssh_password_form(&mut self) {
+        let hosts = self.ssh_visible_hosts();
+        let Some(path) = hosts.get(self.ssh_cursor).cloned() else {
+            self.ssh_error = Some("先选择一台主机".to_string());
+            self.redraw_counter += 1;
+            self.wake();
+            return;
+        };
+        self.ssh_target = Some(path.clone());
+        if self.ensure_ssh_unlocked(PendingSsh::SavePassword(path)) {
+            self.ssh_mode = crate::terminal_render::SshMode::Password;
+            self.ssh_input.clear();
+            self.ssh_error = None;
+        }
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Import `~/.ssh/config` under the `imported/` group.
+    pub fn ssh_import_openssh(&mut self) {
+        let path = crate::ssh::expand_home("~/.ssh/config");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let added = self.ssh_store.import_openssh(&text, "imported");
+                match self.ssh_store.save() {
+                    Ok(()) => {
+                        self.status_message = format!("已导入 {added} 台主机到 imported/");
+                        self.ssh_error = None;
+                    }
+                    Err(e) => self.ssh_error = Some(format!("保存失败: {e}")),
+                }
+            }
+            Err(e) => self.ssh_error = Some(format!("读取 {path} 失败: {e}")),
+        }
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Unlock the vault if needed, queueing `pending` for afterwards.
+    ///
+    /// Returns true when the vault is already open.
+    fn ensure_ssh_unlocked(&mut self, pending: PendingSsh) -> bool {
+        if self.ssh_key.is_some() {
+            return true;
+        }
+        self.ssh_pending = Some(pending);
+        self.ssh_mode = crate::terminal_render::SshMode::Unlock;
+        self.ssh_input.clear();
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+        false
+    }
+
+    fn run_pending_ssh(&mut self, pending: PendingSsh) {
+        match pending {
+            PendingSsh::Connect(path) => self.connect_ssh(&path),
+            PendingSsh::SavePassword(path) => {
+                self.ssh_target = Some(path.clone());
+                self.ssh_mode = crate::terminal_render::SshMode::Password;
+                self.ssh_input.clear();
+                self.status_message = format!("设置 {path} 的密码");
+            }
+        }
+    }
+
+    /// Open a tab running `ssh` for the saved host at `path`.
+    pub fn connect_ssh(&mut self, path: &str) {
+        let Some(argv) = self.ssh_store.connect_command(path) else {
+            self.ssh_error = Some(format!("{path} 缺少主机地址"));
+            self.redraw_counter += 1;
+            self.wake();
+            return;
+        };
+        let mut password = None;
+        if self.ssh_store.has_secret(path) {
+            if !self.ensure_ssh_unlocked(PendingSsh::Connect(path.to_string())) {
+                return;
+            }
+            let key = self.ssh_key.as_ref().expect("unlocked above");
+            match self.ssh_store.secret(path, key) {
+                Ok(secret) => password = secret,
+                Err(e) => {
+                    self.ssh_error = Some(e);
+                    self.redraw_counter += 1;
+                    self.wake();
+                    return;
+                }
+            }
+        }
+        // argv is ["ssh", -p <port>?, -l <user>?, -i <key>?, host].
+        let arg_after = |flag: &str| {
+            argv.iter().position(|a| a == flag).map(|i| {
+                argv.get(i + 1).cloned().unwrap_or_default()
+            }).unwrap_or_default()
+        };
+        let user = arg_after("-l");
+        let port = arg_after("-p");
+        let key = arg_after("-i");
+        let host = argv.last().cloned().unwrap_or_default();
+        let mut summary = format!("ssh {host}");
+        if !user.is_empty() {
+            summary = format!("{user}@{host}");
+        }
+        if !port.is_empty() {
+            summary = format!("{summary} -p {port}");
+        }
+        if !key.is_empty() {
+            summary = format!("{summary} -i {key}");
+        }
+
+        let mut config = self.new_shell_config();
+        config.command = Some(argv);
+        config.password = password;
+        self.add_tab_with_config(config);
+        // Echo connection details to the new terminal before it starts interacting.
+        if let Some(pane) = self.active_pane_mut() {
+            let _ = pane.terminal.print_notice(&format!(
+                "[amux] 连接 {summary}"));
+        }
+        self.show_ssh = false;
+        self.ssh_input.clear();
+        self.ssh_mode = crate::terminal_render::SshMode::Browse;
+        self.status_message = format!("SSH: {path}");
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+
     /// Close the settings overlay if it is open.
     pub fn close_settings(&mut self) {
         if self.show_settings {
             self.show_settings = false;
+            self.settings_page = crate::terminal_render::SettingsPage::Main;
+            self.picker_scroll = 0;
+            self.picker_cursor = None;
             self.redraw_counter += 1;
             self.wake();
         }
@@ -274,11 +1195,71 @@ impl App {
         match action {
             SettingsAction::FontMinus => {
                 self.font_size = (self.font_size - 1.0).max(6.0);
-                self.status_message = format!("Font size: {}", self.font_size.round() as i64);
+                self.status_message = format!("字体大小: {}", self.font_size.round() as i64);
+                self.persist_config();
             }
             SettingsAction::FontPlus => {
                 self.font_size = (self.font_size + 1.0).min(72.0);
-                self.status_message = format!("Font size: {}", self.font_size.round() as i64);
+                self.status_message = format!("字体大小: {}", self.font_size.round() as i64);
+                self.persist_config();
+            }
+            SettingsAction::OpenFontPage => {
+                self.settings_page = crate::terminal_render::SettingsPage::Font;
+                self.picker_scroll = 0;
+                self.picker_cursor = None;
+            }
+            SettingsAction::OpenThemePage => {
+                self.settings_page = crate::terminal_render::SettingsPage::Theme;
+                self.picker_scroll = 0;
+                self.picker_cursor = None;
+            }
+            SettingsAction::OpenGpuPage => {
+                self.settings_page = crate::terminal_render::SettingsPage::Gpu;
+                self.picker_scroll = 0;
+                self.picker_cursor = None;
+            }
+            SettingsAction::OpenShellPage => {
+                self.settings_page = crate::terminal_render::SettingsPage::Shell;
+                self.picker_scroll = 0;
+                self.picker_cursor = None;
+            }
+            SettingsAction::Back => {
+                self.settings_page = crate::terminal_render::SettingsPage::Main;
+                self.picker_scroll = 0;
+                self.picker_cursor = None;
+            }
+            SettingsAction::PickFont(index) => {
+                if let Some(choice) = self.font_choices.get(index) {
+                    let name = choice.name.clone();
+                    self.set_font(&name);
+                }
+                self.settings_page = crate::terminal_render::SettingsPage::Main;
+                self.picker_scroll = 0;
+                self.picker_cursor = None;
+            }
+            SettingsAction::PickTheme(index) => {
+                if let Some(theme) = crate::theme::THEMES.get(index) {
+                    self.set_theme(theme.name);
+                }
+                self.settings_page = crate::terminal_render::SettingsPage::Main;
+                self.picker_scroll = 0;
+                self.picker_cursor = None;
+            }
+            SettingsAction::PickGpu(index) => {
+                if let Some(backend) = crate::gpu::BACKENDS.get(index) {
+                    self.set_gpu_backend(backend.id);
+                }
+                self.settings_page = crate::terminal_render::SettingsPage::Main;
+                self.picker_scroll = 0;
+                self.picker_cursor = None;
+            }
+            SettingsAction::PickShell(index) => {
+                if let Some(shell) = crate::shell::Shell::choices().get(index) {
+                    self.set_shell(shell.id());
+                }
+                self.settings_page = crate::terminal_render::SettingsPage::Main;
+                self.picker_scroll = 0;
+                self.picker_cursor = None;
             }
             SettingsAction::ToggleSidebar => {
                 self.show_sidebar = !self.show_sidebar;
@@ -291,6 +1272,7 @@ impl App {
             SettingsAction::ToggleSingleInstance => {
                 self.user_config.single_instance = !self.user_config.single_instance;
                 self.status_message = format!("Single instance: {}", self.user_config.single_instance);
+                self.persist_config();
             }
             SettingsAction::OpenConfigDir => {
                 crate::config::open_config_dir();
@@ -310,6 +1292,148 @@ impl App {
         }
         self.redraw_counter += 1;
         self.wake();
+    }
+
+    /// Pick the terminal font family.
+    ///
+    /// Only the caches depend on it: cell metrics come from the new face on the
+    /// next frame, which re-derives every pane's grid and resizes the PTYs, so
+    /// there is nothing per-pane to update here.
+    pub fn set_font(&mut self, name: &str) {
+        if !crate::fonts::set_active(name) {
+            return;
+        }
+        crate::terminal_render::invalidate_font_caches();
+        let name = crate::fonts::active();
+        self.font_name = name.clone();
+        self.user_config.font = name;
+        self.status_message = format!("终端字体: {}", self.font_name);
+        self.persist_config();
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Pick the colour scheme and hand it to every live pane.
+    pub fn set_theme(&mut self, name: &str) {
+        let theme = crate::theme::set_active(name);
+        self.theme_name = theme.name.to_string();
+        self.user_config.theme = theme.name.to_string();
+        for group in &mut self.groups {
+            for tab in &mut group.tabs {
+                tab.pane_tree
+                    .for_each_mut(&mut |pane, _| pane.terminal.set_theme(theme));
+            }
+        }
+        self.status_message = format!("配色主题: {}", theme.label);
+        self.persist_config();
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Pin a wgpu backend for the next launch (`auto`, `dx12`, `gl`, `vulkan`).
+    ///
+    /// The renderer is already running on the backend chosen at startup, so
+    /// this only records the choice; the status line says so.
+    pub fn set_gpu_backend(&mut self, id: &str) {
+        let id = crate::gpu::normalized(id);
+        self.user_config.wgpu_backend = id.to_string();
+        self.status_message = format!("GPU 后端: {}（下次启动生效）", crate::gpu::label(id));
+        self.persist_config();
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Pick the shell fresh panes and tabs spawn with.
+    ///
+    /// The choice takes effect on the next shell spawned; existing panes are
+    /// left running the shell they started with.
+    pub fn set_shell(&mut self, id: &str) {
+        let shell = crate::shell::Shell::normalized(id);
+        self.shell_id = shell.id().to_string();
+        self.terminal_config.shell = shell;
+        self.user_config.shell = shell.id().to_string();
+        self.status_message = format!("Shell: {}", shell.label());
+        self.persist_config();
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Rows of the picker on the open settings page.
+    fn picker_entries(&self) -> usize {
+        use crate::terminal_render::SettingsPage;
+        match self.settings_page {
+            SettingsPage::Main => 0,
+            SettingsPage::Font => self.font_choices.len(),
+            SettingsPage::Theme => crate::theme::THEMES.len(),
+            SettingsPage::Gpu => crate::gpu::BACKENDS.len(),
+            SettingsPage::Shell => crate::shell::Shell::choices().len(),
+        }
+    }
+
+    /// Scroll the picker of the open settings page, `delta` in rows towards
+    /// later entries.
+    pub fn scroll_picker(&mut self, delta: i32) {
+        let entries = self.picker_entries();
+        let visible = crate::terminal_render::PICKER_VISIBLE;
+        let max = entries.saturating_sub(visible);
+        let next = (self.picker_scroll as i32 + delta).clamp(0, max as i32) as usize;
+        if next != self.picker_scroll {
+            self.picker_scroll = next;
+            // The selection belongs to the rows on screen, so a scrolled-away
+            // cursor lands back on the nearest visible one.
+            if let Some(cursor) = self.picker_cursor {
+                let clamped = cursor.clamp(next, (next + visible - 1).min(entries.saturating_sub(1)));
+                self.picker_cursor = Some(clamped);
+            }
+            self.redraw_counter += 1;
+            self.wake();
+        }
+    }
+
+    /// Move the keyboard selection of the open picker `delta` rows, scrolling
+    /// the window only when the cursor would leave it.
+    pub fn move_picker_cursor(&mut self, delta: i32) {
+        let entries = self.picker_entries();
+        if entries == 0 {
+            return;
+        }
+        let visible = crate::terminal_render::PICKER_VISIBLE;
+        let max = entries.saturating_sub(visible);
+        let next = (self.picker_cursor.unwrap_or(0) as i32 + delta).clamp(0, entries as i32 - 1) as usize;
+        let moved = self.picker_cursor != Some(next);
+        self.picker_cursor = Some(next);
+        let start = self.picker_scroll.min(max);
+        let start = if next < start {
+            next.min(max)
+        } else if next >= start + visible {
+            (next + 1 - visible).min(max)
+        } else {
+            start
+        };
+        let scrolled = start != self.picker_scroll;
+        if scrolled {
+            self.picker_scroll = start;
+        }
+        if moved || scrolled {
+            self.redraw_counter += 1;
+            self.wake();
+        }
+    }
+
+    /// Apply whichever row the keyboard selection rests on.
+    pub fn confirm_picker(&mut self) {
+        use crate::terminal_render::{SettingsAction, SettingsPage};
+        let Some(index) = self.picker_cursor else {
+            return;
+        };
+        let action = match self.settings_page {
+            SettingsPage::Main => return,
+            SettingsPage::Font => SettingsAction::PickFont(index),
+            SettingsPage::Theme => SettingsAction::PickTheme(index),
+            SettingsPage::Gpu => SettingsAction::PickGpu(index),
+            SettingsPage::Shell => SettingsAction::PickShell(index),
+        };
+        self.apply_settings_action(action);
     }
 
     /// Handle queued single-instance requests: open tabs and raise the window.
@@ -489,6 +1613,10 @@ impl App {
         // The overlays are exclusive: the settings panel would swallow the
         // confirmation's clicks.
         self.show_settings = false;
+        self.show_command = false;
+        self.show_command_help = false;
+        self.show_command_version = false;
+        self.show_ssh = false;
         self.set_tooltip(None);
         let name = self.groups[index].name.clone();
         self.pending_group_close = Some(index);
@@ -788,6 +1916,20 @@ impl App {
 
     /// Close the active pane
     pub fn close_pane(&mut self) {
+        // A single-pane tab is a terminal with no splits: closing it closes the tab.
+        let single_pane = self
+            .active_group()
+            .and_then(|g| g.tabs.get(g.active_tab_index))
+            .map(|t| t.pane_tree.pane_count() <= 1)
+            .unwrap_or(false);
+        if single_pane {
+            let idx = self
+                .active_group()
+                .map(|g| g.active_tab_index)
+                .unwrap_or(0);
+            self.remove_tab_at(idx);
+            return;
+        }
         if let Some(group) = self.active_group_mut() {
             if group.close_active_pane() {
                 self.status_message = "Closed pane".to_string();
@@ -815,6 +1957,8 @@ impl App {
 
     // ─── Key handling ───
 
+    // ─── Key handling ───
+
     /// Handle key events, including prefix mode
     pub fn handle_key(&mut self, key: &str) {
         if let Some(pane) = self.active_pane_mut() {
@@ -828,14 +1972,19 @@ impl App {
                 "%" => self.split_pane(SplitDirection::Vertical),
                 "n" => self.next_pane(),
                 "p" => self.prev_pane(),
-                "x" => self.close_pane(),
+                "r" => {
+                    if let Some(pane) = self.active_pane_mut() {
+                        pane.terminal.scroll_to_bottom();
+                        self.status_message = "Reloaded: back to live prompt".to_string();
+                    }
+                }
                 "t" => self.add_tab(),
-                "w" => self.remove_tab(),
                 "g" => self.next_group(),
                 "b" => {
                     self.show_sidebar = !self.show_sidebar;
                     self.status_message = format!("Sidebar visibility: {}", self.show_sidebar);
                 }
+                "x" => self.close_pane(),
                 _ => {
                     // Check for tab switching with number keys
                     if let Ok(num) = key.parse::<usize>() {
@@ -961,6 +2110,10 @@ impl App {
 
     /// Scroll the active terminal pane by delta_lines (positive = scroll up into history, negative = scroll down)
     pub fn scroll_terminal(&mut self, delta_lines: i32) {
+        // The pointer is still where it was, but the content under it moved;
+        // the underlined link would point at the wrong row.
+        self.hover_link_cell = None;
+        self.clear_link_hover();
         if let Some(pane) = self.active_pane_mut() {
             pane.terminal.scroll_viewport(delta_lines);
             // Force a redraw
@@ -1051,7 +2204,74 @@ impl App {
             return;
         }
 
-        // 0. System settings overlay is modal: it swallows every click.
+        // 0. SSH manager is modal: a click connects a host, focuses a form
+        // field or picks a key; anything else is swallowed.
+        if self.show_ssh {
+            use crate::terminal_render::SshMode;
+            let within = |rect: &crate::pane_tree::Rect| {
+                px >= rect.x && px <= rect.x + rect.width && py >= rect.y && py <= rect.y + rect.height
+            };
+            match self.ssh_mode {
+                SshMode::Browse => {
+                    let hit = self
+                        .ssh_items
+                        .iter()
+                        .find(|(_, rect)| within(rect))
+                        .map(|(path, _)| path.clone());
+                    if let Some(path) = hit {
+                        if let Some(index) = self.ssh_visible_hosts().iter().position(|p| p == &path) {
+                            self.ssh_cursor = index;
+                        }
+                        self.connect_ssh(&path);
+                    }
+                }
+                SshMode::HostForm => {
+                    let hit = self
+                        .ssh_form_items
+                        .iter()
+                        .find(|(_, rect)| within(rect))
+                        .map(|(index, _)| *index);
+                    if let Some(index) = hit {
+                        self.ssh_form_focus_field(index);
+                    }
+                }
+                SshMode::KeyPicker => {
+                    let hit = self
+                        .ssh_key_items
+                        .iter()
+                        .find(|(_, rect)| within(rect))
+                        .map(|(index, _)| *index);
+                    if let Some(index) = hit {
+                        self.ssh_key_cursor = index;
+                        self.ssh_pick_key();
+                    }
+                }
+                SshMode::Password | SshMode::Unlock => {}
+            }
+            return;
+        }
+
+        // 0b. Command overlays are modal: they swallow every click.
+        if self.close_command_info() {
+            return;
+        }
+        if self.show_command {
+            let hit = self
+                .command_items
+                .iter()
+                .find(|(_, rect)| {
+                    px >= rect.x && px <= rect.x + rect.width && py >= rect.y && py <= rect.y + rect.height
+                })
+                .map(|(action, _)| *action);
+            match hit {
+                Some(action) => self.run_command(action, ""),
+                // A click outside the list keeps the palette open.
+                None => {}
+            }
+            return;
+        }
+
+        // 0b. System settings overlay is modal: it swallows every click.
         if self.show_settings {
             let hit = self
                 .settings_items
@@ -1168,6 +2388,23 @@ impl App {
         let clicked = self.find_pane_at(px, py);
         if let Some((pane_id, rect)) = clicked {
             self.focus_pane_by_id(pane_id);
+            // Ctrl+Click opens a link before anything else sees the press: the
+            // link wins even inside a mouse-tracking app, and no local
+            // selection starts.
+            if ctrl && button == xilem::masonry::core::PointerButton::Primary {
+                if let Some(link) = self.link_at_pos(pane_id, rect, px, py) {
+                    self.clear_link_hover();
+                    self.hover_link_cell = None;
+                    // A link click is not a selection: drop any old one so the
+                    // release handler does not copy it to the clipboard.
+                    if let Some(pane) = self.active_pane_mut() {
+                        pane.terminal.clear_selection();
+                    }
+                    self.drag_selection_focus = None;
+                    self.open_link(link.url);
+                    return;
+                }
+            }
             // Capture the mouse for any primary press so a drag keeps receiving
             // moves — and its release — after the cursor leaves the window.
             if button == xilem::masonry::core::PointerButton::Primary {
@@ -1211,7 +2448,7 @@ impl App {
                             // Right click -> Paste clipboard content
                             if let Some(ref mut clip) = self.clipboard {
                                 if let Ok(text) = clip.get_contents() {
-                                    let _ = pane.terminal.write_input(text.as_bytes());
+                                    let _ = pane.terminal.paste_text(&text);
                                 }
                             }
                             pane.terminal.clear_selection();
@@ -1237,6 +2474,11 @@ impl App {
         ctrl: bool,
     ) -> bool {
         if shift {
+            return false;
+        }
+        // The right button is amux's paste, so a mouse-capturing app never sees
+        // it: reporting it would swallow every paste inside a TUI.
+        if btn_id == 1 {
             return false;
         }
         if let Some(group) = self.groups.get_mut(self.active_group_index) {
@@ -1337,6 +2579,8 @@ impl App {
         self.split_drag = None;
         self.drag_selection_focus = None;
         self.set_auto_scroll(None);
+        self.hover_link_cell = None;
+        self.clear_link_hover();
         crate::win_util::release_mouse();
         self.redraw_counter += 1;
         self.wake();
@@ -1443,6 +2687,14 @@ pub fn handle_mouse_move(&mut self, px: f64, py: f64, is_dragging: bool, shift: 
             changed |= self.hover_affects_paint();
         }
 
+        // Ctrl turns the pointer into a link probe: hovering a link underlines
+        // it so a Ctrl+Click is predictable. A drag or a scrollbar/splitter
+        // grab is not a link probe.
+        let probing = ctrl && !is_dragging
+            && self.scrollbar_drag.is_none()
+            && self.split_drag.is_none();
+        changed |= self.update_link_hover(px, py, probing);
+
         // Scrollbar drag takes precedence over the widget's own drag state: it
         // is driven by `scrollbar_drag`, which outlives the press that set it.
         if let Some(drag) = self.scrollbar_drag {
@@ -1506,8 +2758,109 @@ pub fn handle_mouse_move(&mut self, px: f64, py: f64, is_dragging: bool, shift: 
     /// highlight their close button.
     fn hover_affects_paint(&self) -> bool {
         self.show_settings
+            || self.show_command
+            || self.show_command_help
+            || self.show_command_version
+            || self.show_ssh
             || self.pending_group_close.is_some()
             || self.last_pane_layouts.len() > 1
+    }
+
+    /// Terminal row and column under a pointer position inside a pane.
+    fn cell_in(
+        &self,
+        rect: crate::pane_tree::Rect,
+        px: f64,
+        py: f64,
+        cols: usize,
+        rows: usize,
+    ) -> (i32, usize) {
+        let col = (((px - rect.x) / self.cell_w).floor().max(0.0) as usize)
+            .min(cols.saturating_sub(1));
+        let row = (((py - rect.y) / self.cell_h).floor().max(0.0) as usize)
+            .min(rows.saturating_sub(1));
+        (row as i32, col)
+    }
+
+    /// The link under a pointer position, if the pane's output has one there.
+    fn link_at_pos(
+        &self,
+        pane_id: PaneId,
+        rect: crate::pane_tree::Rect,
+        px: f64,
+        py: f64,
+    ) -> Option<crate::links::LinkSpan> {
+        let pane = self.find_pane(pane_id)?;
+        let cols = pane.terminal.grid_cols();
+        let rows = pane.terminal.grid_rows();
+        let (row, col) = self.cell_in(rect, px, py, cols, rows);
+        pane.terminal.link_at(row as usize, col)
+    }
+
+    /// Re-probe the link under the pointer while Ctrl is held.
+    ///
+    /// The engine query only runs when the pointer enters a new cell; a move
+    /// inside the same cell cannot change the answer. Returns whether the
+    /// picture changed (the underline is shown or hidden).
+    fn update_link_hover(&mut self, px: f64, py: f64, probing: bool) -> bool {
+        if !probing {
+            self.hover_link_cell = None;
+            return self.clear_link_hover();
+        }
+        let Some((pane_id, rect)) = self.find_pane_at(px, py) else {
+            self.hover_link_cell = None;
+            return self.clear_link_hover();
+        };
+        let Some(pane) = self.find_pane(pane_id) else {
+            self.hover_link_cell = None;
+            return self.clear_link_hover();
+        };
+        let cols = pane.terminal.grid_cols();
+        let rows = pane.terminal.grid_rows();
+        let (row, col) = self.cell_in(rect, px, py, cols, rows);
+        if self.hover_link_cell == Some((pane_id, row, col)) {
+            return false;
+        }
+        // The borrowed pane ends with this query; the bookkeeping below mutates
+        // the app, so it must come after the last use of `pane`.
+        let link = pane
+            .terminal
+            .link_at(row as usize, col)
+            .map(|link| HoverLink {
+                pane_id,
+                row,
+                start_col: link.start_col,
+                end_col: link.end_col,
+                url: link.url,
+            });
+        self.hover_link_cell = Some((pane_id, row, col));
+        let changed = link != self.hover_link;
+        self.hover_link = link;
+        if changed {
+            crate::terminal_keyboard::set_link_hover(self.hover_link.is_some());
+        }
+        changed
+    }
+
+    /// Drop the hovered link (the pointer left it, or Ctrl was released).
+    fn clear_link_hover(&mut self) -> bool {
+        if self.hover_link.take().is_some() {
+            crate::terminal_keyboard::set_link_hover(false);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Hand an accepted URL to the desktop's browser / mail client.
+    fn open_link(&mut self, url: String) {
+        if crate::links::is_openable(&url) {
+            crate::win_util::open_url(&url);
+            self.status_message = format!("Opened {}", shorten_url(&url));
+        } else {
+            self.status_message = format!("Refused link {}", shorten_url(&url));
+        }
+        self.redraw_counter += 1;
     }
 
     /// Handle mouse button release up at coordinates (px, py)
@@ -1552,6 +2905,33 @@ pub fn handle_mouse_move(&mut self, px: f64, py: f64, is_dragging: bool, shift: 
 
     /// Scroll wheel: report to the app if it captures the mouse, else scrollback.
     pub fn handle_scroll(&mut self, delta_lines: i32, px: f64, py: f64, shift: bool, alt: bool, ctrl: bool) {
+        // The settings overlay owns the screen while it is open, and a picker
+        // list is longer than the panel: the wheel scrolls that list rather
+        // than the terminal behind the modal.
+        if self.show_settings {
+            self.scroll_picker(-delta_lines);
+            return;
+        }
+        // The command overlays own the screen while open.
+        if self.show_command || self.show_command_help || self.show_command_version {
+            return;
+        }
+        // The SSH manager scrolls its own tree, not the terminal behind it.
+        if self.show_ssh {
+            if self.ssh_mode != crate::terminal_render::SshMode::Browse {
+                return;
+            }
+            let rows = self.ssh_store.entries(&self.ssh_input).len();
+            let visible = crate::terminal_render::PICKER_VISIBLE;
+            let max = rows.saturating_sub(visible);
+            let next = (self.ssh_scroll as i32 - delta_lines).clamp(0, max as i32) as usize;
+            if next != self.ssh_scroll {
+                self.ssh_scroll = next;
+                self.redraw_counter += 1;
+                self.wake();
+            }
+            return;
+        }
         if !shift {
             if let Some(active_id) = self.active_pane().map(|p| p.id) {
                 let rect = self
@@ -1630,6 +3010,11 @@ pub fn handle_mouse_move(&mut self, px: f64, py: f64, is_dragging: bool, shift: 
         if shift {
             return false;
         }
+        // Mirrors try_report_press: a right press is handled locally, so the
+        // matching release must not reach the app either.
+        if btn_id == 1 {
+            return false;
+        }
         let active_id = match self.active_pane() {
             Some(p) => p.id,
             None => return false,
@@ -1658,16 +3043,48 @@ pub fn handle_mouse_move(&mut self, px: f64, py: f64, is_dragging: bool, shift: 
         false
     }
 
-    /// Save current state to config file (font_size, window size/position)
-    pub fn save_config(&self, position: Option<crate::config::WindowPosition>) {
+    /// Settings that belong in `config.toml`, taken from the live state.
+    fn config_snapshot(&self) -> Config {
         let mut cfg = self.user_config.clone();
         cfg.font_size = self.font_size;
-        cfg.window.width = self.window_size.0.max(100.0);
-        cfg.window.height = self.window_size.1.max(100.0);
+        cfg.font = self.font_name.clone();
+        cfg.theme = crate::theme::active_name();
+        // Before the first layout the window reports (0, 0); keep the size from
+        // the file rather than clamping the saved geometry to the minimum.
+        if self.window_size.0 > 0.0 && self.window_size.1 > 0.0 {
+            cfg.window.width = self.window_size.0.max(100.0);
+            cfg.window.height = self.window_size.1.max(100.0);
+        }
         cfg.window.maximized = self.window_maximized;
-        cfg.window.position = position;
-        if let Ok(content) = toml::to_string_pretty(&cfg) {
-            let _ = std::fs::write(crate::config::Config::path(), content);
+        cfg
+    }
+
+    /// Persist immediately after a settings change, so a crash or a forced
+    /// kill does not undo it. The window position is refreshed here too.
+    pub fn persist_config(&mut self) {
+        let mut cfg = self.config_snapshot();
+        if let Some(position) = crate::win_util::get_window_position() {
+            cfg.window.position = Some(position);
+        }
+        self.write_config(&cfg);
+    }
+
+    /// Save on exit, when the caller has just read the final window geometry.
+    pub fn save_config(&mut self, position: Option<crate::config::WindowPosition>) {
+        let mut cfg = self.config_snapshot();
+        // An unreadable window keeps the last stored position rather than
+        // erasing it.
+        cfg.window.position = position.or_else(|| cfg.window.position.clone());
+        self.write_config(&cfg);
+    }
+
+    fn write_config(&mut self, cfg: &Config) {
+        match cfg.save() {
+            Ok(()) => log::debug!("Saved config to {:?}", Config::path()),
+            Err(e) => {
+                log::warn!("Failed to save config to {:?}: {e}", Config::path());
+                self.status_message = format!("Config save failed: {e}");
+            }
         }
     }
 
@@ -1758,5 +3175,16 @@ fn pointer_btn_id(button: xilem::masonry::core::PointerButton) -> u8 {
         Auxiliary => 2,
         _ => 255,
     }
+}
+
+/// Keep a link out of a long status line.
+fn shorten_url(url: &str) -> String {
+    const MAX: usize = 64;
+    if url.chars().count() <= MAX {
+        return url.to_string();
+    }
+    let mut short: String = url.chars().take(MAX).collect();
+    short.push('…');
+    short
 }
 

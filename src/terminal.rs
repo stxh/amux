@@ -1,12 +1,17 @@
 use libghostty_vt::key::Mods;
+use crate::links::LinkSpan;
 use libghostty_vt::mouse::{
     Action as MouseAction, Button as MouseButton, Encoder as MouseEncoder, EncoderSize,
     Event as MouseEvent, Position as MousePosition,
 };
 use libghostty_vt::render::{CellIterator, RenderState, RowIterator};
 use libghostty_vt::selection::{FormatOptions, SelectLineOptions, SelectWordOptions, Selection};
-use libghostty_vt::style::{Palette, RgbColor};
-use libghostty_vt::terminal::{Options as TerminalOptions, Point, PointCoordinate, ScrollViewport};
+use crate::shell::Shell;
+use crate::theme::Theme;
+use libghostty_vt::paste;
+use libghostty_vt::terminal::{
+    Mode, Options as TerminalOptions, Point, PointCoordinate, ScrollViewport,
+};
 use libghostty_vt::Terminal as GhosttyTerminal;
 use portable_pty::{MasterPty, PtySize};
 use std::cell::RefCell;
@@ -26,6 +31,14 @@ pub struct TerminalConfig {
     pub cell_height: u16,
     /// Initial working directory for spawned shells (from `amux <path>`).
     pub working_dir: Option<std::path::PathBuf>,
+    /// The shell a pane spawns with.
+    pub shell: Shell,
+    /// An explicit program to spawn instead of the shell (e.g. `ssh <host>`
+    /// for the `/ssh` command). When set, it overrides [`Self::shell`].
+    pub command: Option<Vec<String>>,
+    /// Password to type when ssh asks for one. Kept out of the persisted
+    /// config; only a per-spawn clone carries it.
+    pub password: Option<String>,
 }
 
 impl Default for TerminalConfig {
@@ -36,37 +49,24 @@ impl Default for TerminalConfig {
             cell_width: 10,
             cell_height: 28,
             working_dir: None,
+            shell: Shell::default(),
+            command: None,
+            password: None,
         }
     }
 }
 
 const MAX_SCROLLBACK: usize = 10000;
 
-/// Catppuccin Mocha 256-color palette injected into the engine so it is
-/// the single source of truth for colors (OSC 4/10/11 then work naturally).
-fn catppuccin_palette() -> Palette {
-    let ansi16: [(u8, u8, u8); 16] = [
-        (0x45, 0x47, 0x5a), (0xf3, 0x8b, 0xa8), (0xa6, 0xe3, 0xa1), (0xf9, 0xe2, 0xaf),
-        (0x89, 0xb4, 0xfa), (0xcb, 0xb6, 0xff), (0x94, 0xe2, 0xd5), (0xc6, 0xd0, 0xf5),
-        (0x58, 0x5b, 0x70), (0xf3, 0x8b, 0xa8), (0xa6, 0xe3, 0xa1), (0xf9, 0xe2, 0xaf),
-        (0x89, 0xb4, 0xfa), (0xcb, 0xb6, 0xff), (0x94, 0xe2, 0xd5), (0xc6, 0xd0, 0xf5),
-    ];
-    let mut entries = [RgbColor { r: 0, g: 0, b: 0 }; 256];
-    for (i, c) in ansi16.iter().enumerate() {
-        entries[i] = RgbColor { r: c.0, g: c.1, b: c.2 };
-    }
-    for i in 0..216u32 {
-        entries[16 + i as usize] = RgbColor {
-            r: ((i / 36) * 51) as u8,
-            g: (((i % 36) / 6) * 51) as u8,
-            b: ((i % 6) * 51) as u8,
-        };
-    }
-    for i in 0..24u32 {
-        let gray = (8 + i * 10) as u8;
-        entries[232 + i as usize] = RgbColor { r: gray, g: gray, b: gray };
-    }
-    Palette(entries)
+/// Hand a colour scheme to the engine, which then is the single source of
+/// truth for the pane's colours (OSC 4/10/11 keep working on top of it).
+fn apply_theme(term: &mut GhosttyTerminal<'_, '_>, theme: &Theme) {
+    term.set_default_fg_color(Some(theme.fg)).expect("set default fg");
+    term.set_default_bg_color(Some(theme.bg)).expect("set default bg");
+    term.set_default_cursor_color(Some(theme.cursor))
+        .expect("set default cursor");
+    term.set_default_color_palette(Some(theme.palette()))
+        .expect("set palette");
 }
 
 /// Ghostty engine + render state, owned by the UI thread.
@@ -107,6 +107,10 @@ pub struct Terminal {
     osc_pwd: Arc<Mutex<Option<String>>>,
     /// Live shell process id, used to read its current directory.
     shell_pid: Option<u32>,
+    /// Password to answer an ssh prompt with, taken once.
+    pending_password: Mutex<Option<String>>,
+    /// Tail of recent PTY output, scanned for a password prompt.
+    password_scan: Mutex<String>,
     sel_anchor: Option<Point>,
 }
 
@@ -129,12 +133,7 @@ impl Terminal {
         })
         .expect("failed to create ghostty terminal");
 
-        term.set_default_fg_color(Some(RgbColor { r: 0xc6, g: 0xd0, b: 0xf5 }))
-            .expect("set default fg");
-        term.set_default_bg_color(Some(RgbColor { r: 0x1e, g: 0x1e, b: 0x2e }))
-            .expect("set default bg");
-        term.set_default_color_palette(Some(catppuccin_palette()))
-            .expect("set palette");
+        apply_theme(&mut term, crate::theme::active());
 
         // Route query responses (DSR/DA/cursor reports) back to the PTY.
         {
@@ -215,6 +214,8 @@ impl Terminal {
             title,
             osc_pwd,
             shell_pid: None,
+            pending_password: Mutex::new(config.password.clone()),
+            password_scan: Mutex::new(String::new()),
             sel_anchor: None,
         }
     }
@@ -222,6 +223,15 @@ impl Terminal {
     /// Borrow the engine mutably (UI-thread only).
     pub(crate) fn engine(&self) -> std::cell::RefMut<'_, Engine> {
         self.engine.borrow_mut()
+    }
+
+    /// Re-inject the colour scheme into this pane's engine.
+    ///
+    /// The render state is refreshed from the terminal every frame, so nothing
+    /// else has to happen for the new colours to show.
+    pub fn set_theme(&self, theme: &Theme) {
+        let mut eng = self.engine();
+        apply_theme(&mut eng.term, theme);
     }
 
     /// Start a PTY shell process (e.g., zsh, bash, powershell)
@@ -237,10 +247,20 @@ impl Terminal {
 
         let pair = pty_system.openpty(size)?;
         let mut cmd = portable_pty::CommandBuilder::new_default_prog();
+        // An explicit command is a `Vec<String>` list, e.g. `["ssh", "host"]`.
+        // It overrides the pane's configured shell entirely.
+        if let Some(cmd_list) = &self.config.command {
+            let args: Vec<std::ffi::OsString> =
+                cmd_list.iter().map(std::ffi::OsString::from).collect();
+            cmd = portable_pty::CommandBuilder::from_argv(args);
+        } else if let Some(program) = self.config.shell.program() {
+            // The pane's configured shell wins over the platform default, so a
+            // quick-launch of a specific shell actually spawns that shell.
+            cmd = portable_pty::CommandBuilder::new(program);
+        }
         if let Some(dir) = &self.config.working_dir {
             cmd.cwd(dir);
         }
-
         let child = pair.slave.spawn_command(cmd)?;
         // `cd` moves the shell process' own directory, so remember its pid to
         // read the live path back for the activity-bar tooltip.
@@ -355,6 +375,24 @@ impl Terminal {
         Ok(())
     }
 
+    /// Paste clipboard text into the hosted app, framed the way the app asked.
+    ///
+    /// The engine tracks DEC 2004, so the framing follows what the app requested:
+    /// fenced when it reads a paste as one block (a Bubble Tea TUI such as
+    /// opencode does), bare when it does not.
+    pub fn paste_text(&mut self, text: &str) -> std::io::Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let bracketed = self
+            .engine
+            .borrow()
+            .term
+            .mode(Mode::BRACKETED_PASTE)
+            .unwrap_or(false);
+        self.write_input(&paste_bytes(text, bracketed))
+    }
+
     /// Drain pending PTY data into the terminal and report whether a redraw is needed
     pub fn check_and_clear_redraw(&self) -> bool {
         let mut fed = false;
@@ -366,6 +404,7 @@ impl Terminal {
             let rx = self.pty_rx.lock().unwrap();
             while let Ok(data) = rx.try_recv() {
                 self.engine.borrow_mut().term.vt_write(&data);
+                self.answer_password(&data);
                 fed = true;
             }
         }
@@ -374,6 +413,46 @@ impl Terminal {
         let val = *needs || fed;
         *needs = false;
         val
+    }
+
+    /// Type the stored ssh password once, when ssh asks for it.
+    ///
+    /// The password is not echoed: ssh turns echo off before its prompt. The
+    /// scan buffer keeps a tail of recent output so a prompt split across PTY
+    /// chunks is still recognised, and the password is taken only once.
+    fn answer_password(&self, data: &[u8]) {
+        if self
+            .pending_password
+            .lock()
+            .map(|pending| pending.is_none())
+            .unwrap_or(true)
+        {
+            return;
+        }
+
+        let prompt_seen = {
+            let mut scan = self.password_scan.lock().unwrap();
+            scan.push_str(&String::from_utf8_lossy(data));
+            if scan.len() > 1024 {
+                let cut = scan.len() - 1024;
+                scan.drain(..cut);
+            }
+            let lower = scan.to_ascii_lowercase();
+            looks_like_password_prompt(&lower)
+        };
+        if !prompt_seen {
+            return;
+        }
+
+        let password = self.pending_password.lock().ok().and_then(|mut p| p.take());
+        if let Some(password) = password {
+            if let Some(writer) = &mut *self.pty_writer.lock().unwrap() {
+                let _ = writer.write_all(password.as_bytes());
+                let _ = writer.write_all(b"\r");
+                let _ = writer.flush();
+            }
+            self.password_scan.lock().unwrap().clear();
+        }
     }
 
     /// Whether the shell process has exited (PTY reader thread saw EOF).
@@ -399,6 +478,48 @@ impl Terminal {
     /// Get the active terminal shell title
     pub fn title(&self) -> Option<String> {
         self.title.lock().unwrap().clone()
+    }
+
+    /// Whether the cursor rests on a bare prompt with nothing typed yet.
+    ///
+    /// This is the guard for the `/` command palette: a slash typed at an empty
+    /// prompt opens the palette instead of reaching the shell, while a slash in
+    /// the middle of a command line is written to the PTY as usual.
+    ///
+    /// A real prompt cannot be recognised without shell integration, so this
+    /// looks at the text on the cursor row: it must end with one of the usual
+    /// prompt markers (`$`, `%`, `#`, `>`, `❯`, …) and carry nothing after it.
+    /// Output that happens to end in such a marker is harmless — the palette
+    /// opens over the prompt, and Esc returns to the shell untouched.
+    pub fn prompt_is_empty(&self) -> bool {
+        // A full-screen TUI owns the screen; its last line is not a prompt.
+        {
+            let engine = self.engine.borrow();
+            let alt = engine
+                .term
+                .mode(Mode::ALT_SCREEN)
+                .or_else(|_| engine.term.mode(Mode::ALT_SCREEN_LEGACY))
+                .unwrap_or(false);
+            if alt {
+                return false;
+            }
+        }
+        let Some(line) = self.cursor_line() else {
+            return false;
+        };
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            return true;
+        }
+        const PROMPT_ENDS: [char; 8] = ['$', '%', '#', '>', '❯', '➜', 'λ', '»'];
+        match trimmed
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| PROMPT_ENDS.contains(ch))
+        {
+            Some((idx, ch)) => trimmed[idx + ch.len_utf8()..].trim().is_empty(),
+            None => false,
+        }
     }
 
     /// The shell's current working directory.
@@ -490,6 +611,30 @@ impl Terminal {
             break;
         }
         Some(line)
+    }
+
+    /// The link the pointer rests on at a viewport cell, if any.
+    ///
+    /// An OSC 8 hyperlink wins over plain text: a shell that marked the cells
+    /// said exactly what the target is, and the visible text may be a label.
+    /// Otherwise the row is scanned for a URL.
+    pub fn link_at(&self, row: usize, col: usize) -> Option<LinkSpan> {
+        let mut guard = self.engine();
+        let eng = &mut *guard;
+
+        if let Some(url) = cell_hyperlink(&eng.term, row, col) {
+            if crate::links::is_openable(&url) {
+                let (start_col, end_col) = hyperlink_span(&eng.term, row, col, &url);
+                return Some(LinkSpan {
+                    url,
+                    start_col,
+                    end_col,
+                });
+            }
+        }
+
+        let (text, char_cols) = row_text_cells(eng, row)?;
+        crate::links::find_url_in(&text, &char_cols, col)
     }
 
     /// Get the number of columns in the grid
@@ -759,6 +904,89 @@ impl Terminal {
     }
 }
 
+/// The OSC 8 URI attached to one viewport cell.
+fn cell_hyperlink(term: &GhosttyTerminal<'_, '_>, row: usize, col: usize) -> Option<String> {
+    let point = Point::Viewport(PointCoordinate {
+        x: u16::try_from(col).ok()?,
+        y: u32::try_from(row).ok()?,
+    });
+    let grid_ref = term.grid_ref(point).ok()?;
+    // Most URIs fit the first buffer; a long one reports its required size.
+    let mut buf = vec![0u8; 256];
+    loop {
+        match grid_ref.hyperlink_uri(&mut buf) {
+            Ok(0) => return None,
+            Ok(len) => {
+                let uri = String::from_utf8_lossy(&buf[..len]).into_owned();
+                return (!uri.is_empty()).then_some(uri);
+            }
+            Err(libghostty_vt::Error::OutOfSpace { required }) => {
+                if required <= buf.len() {
+                    return None;
+                }
+                buf.resize(required, 0);
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// The contiguous cells around `col` that carry the same OSC 8 URI.
+fn hyperlink_span(
+    term: &GhosttyTerminal<'_, '_>,
+    row: usize,
+    col: usize,
+    uri: &str,
+) -> (usize, usize) {
+    let mut start = col;
+    while start > 0 && cell_hyperlink(term, row, start - 1).as_deref() == Some(uri) {
+        start -= 1;
+    }
+    let cols = term.cols().unwrap_or(0) as usize;
+    let mut end = col;
+    while end + 1 < cols && cell_hyperlink(term, row, end + 1).as_deref() == Some(uri) {
+        end += 1;
+    }
+    (start, end)
+}
+
+/// The visible text of one viewport row, plus the column of every character.
+///
+/// A grapheme cluster can be several chars, and a wide character occupies two
+/// columns; the map lets the URL scanner report the cells a plain-text link
+/// covers. Only the requested row is read.
+fn row_text_cells(eng: &mut Engine, row: usize) -> Option<(String, Vec<usize>)> {
+    let snapshot = eng.render.update(&eng.term).ok()?;
+    let cols = snapshot.cols().ok()? as usize;
+    let mut row_iter = eng.rows.update(&snapshot).ok()?;
+    let mut text = String::new();
+    let mut char_cols = Vec::new();
+    let mut idx = 0;
+    while let Some(line) = row_iter.next() {
+        if idx == row {
+            if let Ok(mut cells) = eng.cells.update(line) {
+                let mut x = 0;
+                let mut glyph = String::new();
+                while let Some(cell) = cells.next() {
+                    if x >= cols {
+                        break;
+                    }
+                    glyph.clear();
+                    let _ = cell.graphemes_utf8(&mut glyph);
+                    for ch in glyph.chars().filter(|ch| !ch.is_control()) {
+                        text.push(ch);
+                        char_cols.push(x);
+                    }
+                    x += 1;
+                }
+            }
+            return Some((text, char_cols));
+        }
+        idx += 1;
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParserState {
     Ground,
@@ -832,8 +1060,18 @@ impl OscNotificationParser {
         let mut triggered = false;
 
         if payload_str.starts_with("9;") {
+            let rest = &payload_str["9;".len()..];
+            // OSC 9 is overloaded. ConEmu (and the terminals that copied it,
+            // including qoder's shell integration) puts shell-integration
+            // control codes here; only everything else is an iTerm2 desktop
+            // notification. Without this split `OSC 9;4;0;` — the progress bar
+            // being cleared as qoder exits — showed up as a toast reading
+            // "4;0;".
+            if is_conemu_osc9(rest) {
+                return;
+            }
             title = "amux".to_string();
-            body = payload_str["9;".len()..].to_string();
+            body = rest.to_string();
             triggered = true;
         } else if payload_str.starts_with("777;notify;") {
             let payload = &payload_str["777;notify;".len()..];
@@ -882,6 +1120,65 @@ impl OscNotificationParser {
             });
         }
     }
+}
+
+/// Whether the text after `OSC 9;` is one of ConEmu's control extensions.
+///
+/// `OSC 9` means two different things: iTerm2 (and terminals that copied it)
+/// use `OSC 9 ; <message>` for a desktop notification, while ConEmu uses
+/// `OSC 9 ; <command> [ ; <args> ]` for shell integration — sleep, message box,
+/// tab title, taskbar progress, wait-for-input, GUI macros, environment
+/// variables, working directory, … (Ghostty's `osc9.zig` implements the same
+/// grammar). The commands are recognised here so they are never mistaken for a
+/// notification body. `OSC 9;4;0;` in particular is "remove the progress
+/// indicator", which programs emit as they exit.
+fn is_conemu_osc9(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    match bytes.first() {
+        // 9;1;<ms> sleep, 9;10[;<n>] xterm emulation, 9;11;<comment>,
+        // 9;12 prompt mark.
+        Some(b'1') => match bytes.get(1) {
+            Some(b';') => true,
+            Some(b'0') => matches!(bytes.get(2), None | Some(b';')),
+            Some(b'1') => rest.starts_with("11;"),
+            Some(b'2') => rest == "12",
+            _ => false,
+        },
+        // 9;2;<message>, 9;3[;<title>], 9;4;<state>[;<progress>],
+        // 9;6;<macro>, 9;7;<process>, 9;8;<var>, 9;9;<cwd>.
+        Some(b'2' | b'3' | b'4' | b'6' | b'7' | b'8' | b'9') => {
+            bytes.get(1) == Some(&b';')
+        }
+        // 9;5 wait for input, with no argument.
+        Some(b'5') => rest == "5",
+        _ => false,
+    }
+}
+
+/// Whether recent output ends in an ssh password / passphrase prompt.
+///
+/// Lowercased input only. ssh asks `user@host's password:` and
+/// `Enter passphrase for key '...':`; both appear as a plain prompt line, with
+/// echo already disabled by the time the password is typed.
+fn looks_like_password_prompt(lower: &str) -> bool {
+    lower.contains("password:") || lower.contains("password for ") || lower.contains("passphrase")
+}
+
+/// Bytes to put on the wire to paste `text`, xterm-style.
+///
+/// With `bracketed` the payload is fenced so an app that asked for it can tell a
+/// pasted newline from a submitted command. Without fences every newline becomes
+/// a carriage return, i.e. each pasted line runs. Either way the control bytes a
+/// paste must never carry — Ctrl+C, an escape, a forged end fence — are blanked.
+fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    // The clipboard is CRLF on Windows; the encoder maps a lone `\n` to `\r`, so
+    // feeding it CRLF verbatim would submit an extra empty line per break.
+    let mut data = text.replace("\r\n", "\n").into_bytes();
+    let fence = if bracketed { 12 } else { 0 };
+    let mut out = vec![0u8; data.len() + fence];
+    let len = paste::encode(&mut data, bracketed, &mut out).expect("paste encode");
+    out.truncate(len);
+    out
 }
 
 /// Directory named by a PowerShell prompt line (`PS C:\dir> ...`).
@@ -942,7 +1239,40 @@ fn percent_decode(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::powershell_prompt_path;
+    use super::{
+        is_conemu_osc9, looks_like_password_prompt, paste_bytes, powershell_prompt_path, Mode,
+        Terminal, TerminalConfig, MAX_SCROLLBACK,
+    };
+    use libghostty_vt::terminal::Options as TerminalOptions;
+    use libghostty_vt::Terminal as GhosttyTerminal;
+
+    #[test]
+    fn conemu_osc9_commands_are_not_notifications() {
+        // qoder clears its taskbar progress with this as it exits.
+        assert!(is_conemu_osc9("4;0;"));
+        assert!(is_conemu_osc9("4;3;42"));
+        // Shell-integration variants the engine's parser also knows about.
+        assert!(is_conemu_osc9("1;420"));
+        assert!(is_conemu_osc9("10"));
+        assert!(is_conemu_osc9("10;1"));
+        assert!(is_conemu_osc9("11;build"));
+        assert!(is_conemu_osc9("12"));
+        assert!(is_conemu_osc9("2;notice"));
+        assert!(is_conemu_osc9("3;title"));
+        assert!(is_conemu_osc9("5"));
+        assert!(is_conemu_osc9("9;C:\\work"));
+    }
+
+    #[test]
+    fn osc9_notification_bodies_stay_notifications() {
+        assert!(!is_conemu_osc9("Hello world"));
+        assert!(!is_conemu_osc9("build finished"));
+        // A lone number is an iTerm2 message, not a ConEmu command.
+        assert!(!is_conemu_osc9("4"));
+        assert!(!is_conemu_osc9("12 things later"));
+        assert!(!is_conemu_osc9("5 minutes left"));
+        assert!(!is_conemu_osc9(""));
+    }
 
     #[test]
     fn powershell_prompt_names_the_directory() {
@@ -957,5 +1287,112 @@ mod tests {
         assert_eq!(powershell_prompt_path("PS>"), None);
         assert_eq!(powershell_prompt_path("PS HKLM:\\>"), None);
         assert_eq!(powershell_prompt_path(""), None);
+    }
+
+    #[test]
+    fn ssh_password_prompts_are_recognised() {
+        assert!(looks_like_password_prompt(
+            "deploy@10.0.0.5's password: "
+        ));
+        assert!(looks_like_password_prompt("password:"));
+        assert!(looks_like_password_prompt(
+            "enter passphrase for key '/home/u/.ssh/id_ed25519':"
+        ));
+        // Ordinary output is not a prompt.
+        assert!(!looks_like_password_prompt("password updated"));
+        assert!(!looks_like_password_prompt("passwords are case sensitive"));
+    }
+
+    #[test]
+    fn bare_prompt_is_an_empty_input_line() {
+        let term = Terminal::new(&TerminalConfig::default());
+        term.engine().term.vt_write(b"C:\\work>");
+        assert!(term.prompt_is_empty());
+
+        // Typed text after the prompt means a slash belongs to the command.
+        term.engine().term.vt_write(b" echo hi");
+        assert!(!term.prompt_is_empty());
+    }
+
+    #[test]
+    fn full_screen_apps_never_look_like_prompts() {
+        let term = Terminal::new(&TerminalConfig::default());
+        term.engine().term.vt_write(b"\x1b[?1047h");
+        term.engine().term.vt_write(b"C:\\work>");
+        assert!(!term.prompt_is_empty());
+    }
+
+    #[test]
+    fn bracketed_paste_is_fenced_and_keeps_newlines() {
+        assert_eq!(
+            paste_bytes("two\nlines", true),
+            b"\x1b[200~two\nlines\x1b[201~".to_vec()
+        );
+    }
+
+    #[test]
+    fn plain_paste_runs_every_line() {
+        assert_eq!(paste_bytes("two\nlines", false), b"two\rlines".to_vec());
+        // One carriage return per clipboard line break, not one per byte.
+        assert_eq!(paste_bytes("two\r\nlines", false), b"two\rlines".to_vec());
+    }
+
+    #[test]
+    fn bracketed_paste_carries_clipboard_line_breaks_as_newlines() {
+        assert_eq!(
+            paste_bytes("two\r\nlines", true),
+            b"\x1b[200~two\nlines\x1b[201~".to_vec()
+        );
+    }
+
+    #[test]
+    fn paste_blanks_bytes_that_could_inject_commands() {
+        // A clipboard pretending to carry an end fence must not smuggle the escape.
+        let evil = "ok\x1b[201~rm -rf /\x03";
+        assert_eq!(
+            paste_bytes(evil, true),
+            b"\x1b[200~ok [201~rm -rf / \x1b[201~".to_vec()
+        );
+    }
+
+    #[test]
+    fn osc8_hyperlink_covers_the_cells_it_marks() {
+        let term = Terminal::new(&TerminalConfig::default());
+        term.engine()
+            .term
+            .vt_write(b"\x1b]8;;https://example.com/\x07click\x1b]8;;\x07");
+        let span = term.link_at(0, 2).expect("hyperlink under the cell");
+        assert_eq!(span.url, "https://example.com/");
+        assert_eq!((span.start_col, span.end_col), (0, 4));
+        // Past the marked cells there is no link.
+        assert!(term.link_at(0, 6).is_none());
+    }
+
+    #[test]
+    fn plain_text_url_is_found_on_the_row() {
+        let term = Terminal::new(&TerminalConfig::default());
+        term.engine()
+            .term
+            .vt_write(b"see https://example.com/x now");
+        let span = term.link_at(0, 8).expect("plain-text url");
+        assert_eq!(span.url, "https://example.com/x");
+        assert_eq!((span.start_col, span.end_col), (4, 24));
+        assert!(term.link_at(0, 0).is_none());
+    }
+
+    #[test]
+    fn engine_tracks_bracketed_paste_mode() {        // The framing decision reads live DEC 2004, so the engine has to follow
+        // what a TUI like opencode switches on and off.
+        let mut term = GhosttyTerminal::new(TerminalOptions {
+            cols: 80,
+            rows: 24,
+            max_scrollback: MAX_SCROLLBACK,
+        })
+        .expect("terminal");
+        assert!(!term.mode(Mode::BRACKETED_PASTE).unwrap());
+        term.vt_write(b"\x1b[?2004h");
+        assert!(term.mode(Mode::BRACKETED_PASTE).unwrap());
+        term.vt_write(b"\x1b[?2004l");
+        assert!(!term.mode(Mode::BRACKETED_PASTE).unwrap());
     }
 }

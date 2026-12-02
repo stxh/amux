@@ -4,18 +4,25 @@
 
 mod app;
 mod config;
+mod fonts;
+mod gpu;
 mod group;
 mod keyboard;
+mod links;
 mod pane;
 mod pane_tree;
 mod proc_cwd;
+mod shell;
 mod sidebar_icon;
 mod single_instance;
+mod ssh;
 mod tab;
 mod terminal;
 mod terminal_keyboard;
 mod terminal_render;
 mod terminal_view;
+mod theme;
+mod vault;
 
 #[cfg(target_os = "windows")]
 pub mod win_util {
@@ -85,6 +92,39 @@ pub mod win_util {
     pub fn release_mouse() {
         unsafe {
             ReleaseCapture();
+        }
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> *mut c_void;
+    }
+
+    /// Open a URL with the desktop's default handler.
+    ///
+    /// ShellExecuteW is used instead of `cmd /c start` on purpose: a URL is
+    /// untrusted terminal output, and cmd.exe would parse `&` or quotes in it
+    /// as additional commands.
+    pub fn open_url(url: &str) {
+        const SW_SHOWNORMAL: i32 = 1;
+        let operation: Vec<u16> = "open\0".encode_utf16().collect();
+        let file: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
         }
     }
 
@@ -209,6 +249,15 @@ pub mod win_util {
         false
     }
     pub fn bring_to_front() {}
+
+    /// Open a URL with the desktop's default handler.
+    pub fn open_url(url: &str) {
+        #[cfg(target_os = "macos")]
+        let program = "open";
+        #[cfg(not(target_os = "macos"))]
+        let program = "xdg-open";
+        let _ = std::process::Command::new(program).arg(url).spawn();
+    }
 }
 
 use app::App;
@@ -226,16 +275,18 @@ use std::time::Duration;
 /// pane; also the resolution at which the drag's overshoot can be re-applied.
 const AUTO_SCROLL_TICK: Duration = Duration::from_millis(30);
 
-// ─── Catppuccin Mocha Colors ───
-const CRUST: Color = Color::from_rgba8(0x11, 0x11, 0x1b, 0xff);
-const BASE: Color = Color::from_rgba8(0x1e, 0x1e, 0x2e, 0xff);
-const MANTLE: Color = Color::from_rgba8(0x18, 0x18, 0x25, 0xff);
-const SURFACE0: Color = Color::from_rgba8(0x31, 0x32, 0x44, 0xff);
-const SURFACE1: Color = Color::from_rgba8(0x45, 0x47, 0x5a, 0xff);
-const TEXT_COLOR: Color = Color::from_rgba8(0xc6, 0xd0, 0xf5, 0xff);
-const BLUE: Color = Color::from_rgba8(0x89, 0xb4, 0xfa, 0xff);
-#[allow(dead_code)]
-const TEAL: Color = Color::from_rgba8(0x94, 0xe2, 0xd5, 0xff);
+// ─── Interface chrome ───
+//
+// The widget tree paints with the active colour scheme's derived surfaces, the
+// same struct the canvas draws its panels and selections from, so a theme
+// switch cannot leave the activity bar behind. Because the view tree is rebuilt
+// whenever the state changes, switching schemes repaints these too.
+fn chrome() -> crate::theme::Chrome {
+    crate::theme::chrome()
+}
+
+/// A hidden side bar paints its labels with nothing.
+const TRANSPARENT: Color = Color::from_rgba8(0, 0, 0, 0);
 
 /// One activity-bar icon.
 ///
@@ -245,13 +296,25 @@ fn sidebar_item(idx: usize, text: String, is_active: bool, is_plus: bool) -> imp
     use crate::sidebar_icon::{sidebar_icon, SidebarIconEvent};
     use xilem::core::MessageResult;
 
+    let ch = chrome();
+    // The active workspace's icon gets a filled chip surface with the primary
+    // text colour, one step brighter than a tab's title background so the
+    // current workspace still reads at a glance without the old accent tile.
     let bg = if is_active {
-        BASE
+        ch.surface2
     } else {
-        Color::from_rgba8(0x00, 0x00, 0x00, 0x00) // transparent
+        TRANSPARENT
     };
-    let text_color = if is_active { BLUE } else { SURFACE1 };
-    let l = label(text).text_size(14.0).color(text_color);
+    let text_color = if is_active { ch.text } else { ch.surface1 };
+    let l = label(text)
+        .weight(if is_active {
+            xilem::masonry::parley::style::FontWeight::BOLD
+        } else {
+            xilem::masonry::parley::style::FontWeight::NORMAL
+        })
+        .text_size(14.0)
+        .color(text_color);
+
     sized_box(
         sidebar_icon(l, move |data: &mut App, event: SidebarIconEvent| match event {
             // Primary click: switch to this workspace (or add one).
@@ -300,14 +363,22 @@ fn sidebar_item(idx: usize, text: String, is_active: bool, is_plus: bool) -> imp
 /// Settings gear button — the first slot of the left activity bar.
 /// Uses the colour emoji gear so it matches the other activity-bar icons.
 fn settings_gear_item(state: &App) -> impl WidgetView<App> + use<> {
+    let ch = chrome();
     let is_open = state.show_settings;
     let bg = if is_open {
-        BASE
+        ch.surface2
     } else {
-        Color::from_rgba8(0x00, 0x00, 0x00, 0x00) // transparent
+        TRANSPARENT
     };
-    let fg = if is_open { BLUE } else { SURFACE1 };
-    let l = label("⚙️").text_size(14.0).color(fg);
+    let fg = if is_open { ch.text } else { ch.surface1 };
+    let l = label("⚙️")
+        .weight(if is_open {
+            xilem::masonry::parley::style::FontWeight::BOLD
+        } else {
+            xilem::masonry::parley::style::FontWeight::NORMAL
+        })
+        .text_size(14.0)
+        .color(fg);
 
     sized_box(
         crate::terminal_keyboard::focusless_button(l, |data: &mut App| {
@@ -322,6 +393,7 @@ fn settings_gear_item(state: &App) -> impl WidgetView<App> + use<> {
 
 /// Left sidebar - vertical group toolbar (VSCode-style activity bar)
 fn sidebar(state: &App) -> impl WidgetView<App> + use<> {
+    let ch = chrome();
     let mut items: Vec<_> = if state.show_sidebar {
         state.groups.iter().enumerate().map(|(idx, group)| {
             let is_active = idx == state.active_group_index;
@@ -352,7 +424,7 @@ fn sidebar(state: &App) -> impl WidgetView<App> + use<> {
         .cross_axis_alignment(CrossAxisAlignment::Start)
     )
     .fixed_width(Length::px(width))
-    .background(if state.show_sidebar { CRUST } else { Color::from_rgba8(0, 0, 0, 0) })
+    .background(if state.show_sidebar { ch.crust } else { TRANSPARENT })
     .padding(if state.show_sidebar {
         crate::terminal_render::SIDEBAR_PADDING
     } else {
@@ -362,10 +434,11 @@ fn sidebar(state: &App) -> impl WidgetView<App> + use<> {
 
 /// Right sidebar - system monitor panel (toggled via Alt+Ctrl+B)
 fn right_sidebar(state: &App) -> impl WidgetView<App> + use<> {
+    let ch = chrome();
     let width = if state.show_right_sidebar { 120.0 } else { 0.0 };
-    let text_color = if state.show_right_sidebar { TEXT_COLOR } else { Color::from_rgba8(0, 0, 0, 0) };
-    let blue_color = if state.show_right_sidebar { BLUE } else { Color::from_rgba8(0, 0, 0, 0) };
-    let surface1_color = if state.show_right_sidebar { SURFACE1 } else { Color::from_rgba8(0, 0, 0, 0) };
+    let text_color = if state.show_right_sidebar { ch.text } else { TRANSPARENT };
+    let blue_color = if state.show_right_sidebar { ch.accent } else { TRANSPARENT };
+    let surface1_color = if state.show_right_sidebar { ch.surface1 } else { TRANSPARENT };
     let spacer_height = if state.show_right_sidebar { 10.0 } else { 0.0 };
 
     let content = flex_col((
@@ -379,20 +452,21 @@ fn right_sidebar(state: &App) -> impl WidgetView<App> + use<> {
 
     sized_box(content)
         .fixed_width(Length::px(width))
-        .background(if state.show_right_sidebar { CRUST } else { Color::from_rgba8(0, 0, 0, 0) })
+        .background(if state.show_right_sidebar { ch.crust } else { TRANSPARENT })
         .padding(if state.show_right_sidebar { 10.0 } else { 0.0 })
 }
 
 fn tab_item(idx: usize, text: String, is_active: bool) -> impl WidgetView<App> + use<> {
+    let ch = chrome();
     let bg_color = if is_active {
-        SURFACE0
+        ch.surface0
     } else {
-        Color::from_rgba8(0x1e, 0x1e, 0x2e, 0x00) // Transparent
+        TRANSPARENT
     };
     let fg = if is_active {
-        TEXT_COLOR
+        ch.text
     } else {
-        Color::from_rgba8(0x7f, 0x84, 0x9c, 0xff) // muted (subtext0)
+        ch.subtext
     };
 
     // Rounded index-card tab: pill-shaped card, active one filled.
@@ -413,6 +487,7 @@ fn tab_item(idx: usize, text: String, is_active: bool) -> impl WidgetView<App> +
 
 /// Tab bar with active group's tabs
 fn tab_bar(state: &App) -> impl WidgetView<App> + use<> {
+    let ch = chrome();
     let mut items = Vec::new();
     if let Some(group) = state.groups.get(state.active_group_index) {
         for (idx, tab) in group.tabs.iter().enumerate() {
@@ -463,7 +538,7 @@ fn tab_bar(state: &App) -> impl WidgetView<App> + use<> {
     // at the hovered icon's height: the canvas starts this far below the
     // window top.
     .fixed_height(Length::px(crate::terminal_render::TAB_BAR_HEIGHT))
-    .background(MANTLE)
+    .background(ch.mantle)
     .padding(1.0)
 }
 
@@ -560,7 +635,16 @@ fn app_logic(data: &mut App) -> impl WidgetView<App> + use<> {
                 true
             }
             crate::terminal_keyboard::TerminalAction::TextCommit(text) => {
-                if let Some(pane) = state.active_pane_mut() {
+                // While the SSH host form is modal, a Chinese (or otherwise
+                // composed) IME commit edits the focused field instead of the
+                // terminal. `text` is empty for a cancelled composition.
+                if state.show_ssh
+                    && state.ssh_mode
+                        == crate::terminal_render::SshMode::HostForm
+                    && !text.is_empty()
+                {
+                    state.ssh_form_insert(&text);
+                } else if let Some(pane) = state.active_pane_mut() {
                     let _ = pane.terminal.write_input(text.as_bytes());
                 }
                 true
@@ -642,6 +726,12 @@ fn main() {
         }
         // Forwarding failed (stale discovery): fall through and open our own window.
     }
+
+    // A display driver that only supports some of wgpu's backends can abort
+    // the process while Xilem initialises its renderer, so pick a working
+    // backend first (must happen before `Xilem::new_simple`). The config's
+    // `wgpu_backend` pins one; `auto` probes the driver.
+    gpu::select_backend(&cfg.wgpu_backend);
 
     let mut app_state = App::new(cfg.clone(), working_dir);
     if let Some(srv) = single_server {

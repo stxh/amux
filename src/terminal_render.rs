@@ -25,42 +25,58 @@ use crate::app::App;
 use crate::pane_tree::Rect as HitRect;
 use crate::terminal::Terminal;
 
-/// Font fallback chain for terminal glyphs. Cascadia Mono (ships with Windows
-/// Terminal) covers box-drawing, block elements, braille and check marks that
-/// the generic monospace fallback (Consolas) lacks; the bundled Symbols Nerd
-/// Font Mono supplies powerline/Nerd icons (U+E0B0.., U+F0..); Segoe UI
-/// Symbol catches remaining dingbats.
+/// Faces compiled into the binary, registered into the font collection by
+/// [`ensure_bundled_fonts`] so they resolve with nothing installed.
+pub const BUNDLED_FONT_NAMES: [&str; 2] = ["JetBrains Mono", "Symbols Nerd Font Mono"];
+
+/// Font fallback chain for terminal glyphs: the family the user picked, then
+/// the fallbacks that keep symbols, box drawing and CJK covered.
 ///
-/// CJK text fonts are listed explicitly rather than left to system fallback:
-/// Chinese punctuation (，。：；！？（）《》「」etc.) is mostly `Common` script,
-/// so fontique's script-keyed fallback does not route it to a CJK font and it
-/// renders as tofu, even though Han ideographs (true `Han` script) resolve
-/// fine. Naming real CJK families makes every CJK-range codepoint hit them
-/// directly. Uninstalled names are ignored by fontique, so the Windows,
-/// macOS and Linux families can all be listed together.
+/// See [`crate::fonts`] for the chain contents and for how the pickable
+/// families are discovered.
 pub fn term_font_family() -> FontFamily<'static> {
-    FontFamily::Source(Cow::Borrowed(
-        "Cascadia Mono, Consolas, Symbols Nerd Font Mono, Segoe UI Symbol, \
-         Microsoft YaHei, PingFang SC, Noto Sans CJK SC, monospace",
-    ))
+    crate::fonts::family()
 }
 
-static SYMBOL_FONT_REGISTERED: AtomicBool = AtomicBool::new(false);
+/// The chain for the multiplexer's own labels, independent of the terminal
+/// font so a broken or exotic choice cannot take the UI text with it.
+pub fn ui_font_family() -> FontFamily<'static> {
+    crate::fonts::ui_family()
+}
 
+static BUNDLED_FONTS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
-/// Register the bundled Symbols Nerd Font Mono into parley's font collection
-/// once. The collection lives in the app-wide FontContext, so registration
-/// persists across frames.
-pub fn ensure_symbol_font(fcx: &mut FontContext) {
-    if SYMBOL_FONT_REGISTERED.load(Ordering::Relaxed) {
+/// Add the bundled faces (JetBrains Mono and Symbols Nerd Font Mono) to this
+/// collection. Call it once per context, not once per frame: fontique copies
+/// and parses the font data.
+fn register_bundled_fonts(fcx: &mut FontContext) {
+    const REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+    const BOLD: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf");
+    const SYMBOLS: &[u8] = include_bytes!("../assets/fonts/SymbolsNerdFontMono-Regular.ttf");
+    for data in [REGULAR, BOLD, SYMBOLS] {
+        let _ = fcx.collection.register_fonts(data.to_vec().into(), None);
+    }
+}
+
+/// Register the bundled fonts into parley's font collection, so the default face
+/// does not depend on what the user has installed. The collection lives in the
+/// app-wide FontContext, so the work is done once and persists across frames.
+pub fn ensure_bundled_fonts(fcx: &mut FontContext) {
+    if BUNDLED_FONTS_REGISTERED.swap(true, Ordering::Relaxed) {
         return;
     }
-    const DATA: &[u8] = include_bytes!("../assets/fonts/SymbolsNerdFontMono-Regular.ttf");
-    let _ = fcx.collection.register_fonts(DATA.to_vec().into(), None);
-    SYMBOL_FONT_REGISTERED.store(true, Ordering::Relaxed);
-    // The new face can change which font resolves for a codepoint, so any
-    // layout built before registration is no longer trustworthy.
+    register_bundled_fonts(fcx);
+    invalidate_font_caches();
+}
+
+/// Drop everything measured from a font.
+///
+/// A new face resolves differently and has different advances, so a cached
+/// layout, cell metric or label is no longer trustworthy — the same reason the
+/// bundled-font registration clears these.
+pub fn invalidate_font_caches() {
     GLYPH_LAYOUTS.with(|cache| cache.borrow_mut().clear());
+    CELL_METRICS.with(|slot| *slot.borrow_mut() = None);
     UI_TEXT.with(|cache| cache.borrow_mut().clear());
 }
 
@@ -398,17 +414,14 @@ pub(crate) fn profile_frame(frame_ns: u128) {
     });
 }
 
-/// Catppuccin Mocha color scheme
-mod colors {
-    use super::Color;
-    pub const CRUST:     Color = Color::from_rgba8(0x11, 0x11, 0x1b, 0xff);
-    pub const BASE:      Color = Color::from_rgba8(0x1e, 0x1e, 0x2e, 0xff);
-    pub const SURFACE0:  Color = Color::from_rgba8(0x31, 0x32, 0x44, 0xff);
-    pub const SURFACE1:  Color = Color::from_rgba8(0x45, 0x47, 0x5a, 0xff);
-    pub const SURFACE2:  Color = Color::from_rgba8(0x58, 0x5b, 0x70, 0xff);
-    pub const SUBTEXT:   Color = Color::from_rgba8(0xa6, 0xad, 0xc8, 0xff);
-    pub const TEXT:      Color = Color::from_rgba8(0xc6, 0xd0, 0xf5, 0xff);
-    pub const BLUE:      Color = Color::from_rgba8(0x89, 0xb4, 0xfa, 0xff);
+/// The paints of the active colour scheme.
+///
+/// Every non-terminal rect in this module comes from the same derived struct,
+/// so panels, borders and the selection cannot drift away from the ground the
+/// panes sit on. `render_*` functions bind it once (`let ch = chrome()`) rather
+/// than reading it per cell.
+fn chrome() -> crate::theme::Chrome {
+    crate::theme::chrome()
 }
 
 /// Bottom inset below the last text row. Top/left/right are flush. Shared by
@@ -711,11 +724,12 @@ pub fn render_terminal_with_offset(
     lcx: &mut xilem::masonry::parley::LayoutContext<xilem::masonry::core::BrushIndex>,
     pane_id: crate::pane_tree::PaneId,
 ) -> Option<ScrollbarGeometry> {
-    ensure_symbol_font(fcx);
+    ensure_bundled_fonts(fcx);
+    let ch = chrome();
 
     // Background for this pane
     let rect = Rect::new(offset_x, offset_y, offset_x + size.width, offset_y + size.height);
-    painter.fill(&rect, colors::CRUST).draw();
+    painter.fill(&rect, ch.crust).draw();
 
     // Cell metrics come from font probes; caching them keeps every pane from
     // re-running the probe layouts on every frame.
@@ -748,11 +762,11 @@ pub fn render_terminal_with_offset(
     if let Some(sb) = scrollbar {
         // Track background (semi-transparent)
         let track_rect = Rect::new(sb.track_x, sb.track_y, sb.track_x + SCROLLBAR_WIDTH, sb.track_y + sb.track_h);
-        painter.fill(&track_rect, Color::from_rgba8(0x18, 0x18, 0x25, 0x80)).draw();
+        painter.fill(&track_rect, ch.track).draw();
 
         // Thumb — size proportional to viewport/total, position from engine scrollbar offset
         let thumb_rect = Rect::new(sb.track_x + 1.0, sb.thumb_y, sb.track_x + SCROLLBAR_WIDTH - 1.0, sb.thumb_y + sb.thumb_h);
-        painter.fill(&thumb_rect, colors::SURFACE1).draw();
+        painter.fill(&thumb_rect, ch.surface1).draw();
     }
 
     scrollbar
@@ -794,6 +808,7 @@ fn render_grid(
 ) -> (Option<ScrollbarGeometry>, GridStats) {
     const MARGIN: f64 = PANE_MARGIN;
 
+    let ch = chrome();
     let mut stats = GridStats::default();
     let max_displayable_rows = ((size.height - MARGIN).max(0.0) / cell_h).floor() as usize;
     // Vertical stretch for cell-filling glyphs (box drawing / blocks) so they
@@ -827,7 +842,7 @@ fn render_grid(
     let default_fg = term_colors
         .as_ref()
         .map(|c| rgb_to_color(c.foreground))
-        .unwrap_or(colors::TEXT);
+        .unwrap_or(ch.text);
     let cursor_visible = snapshot.cursor_visible().unwrap_or(false);
     let cursor_vp = snapshot.cursor_viewport().ok().flatten();
     let cursor_brush = snapshot
@@ -836,7 +851,7 @@ fn render_grid(
         .flatten()
         .map(rgb_to_color)
         .or_else(|| term_colors.as_ref().and_then(|c| c.cursor).map(rgb_to_color))
-        .unwrap_or(colors::TEXT);
+        .unwrap_or(ch.text);
     // Column of the cursor block, hoisted out of the row loop. The cursor only
     // shows on the active pane, and it lives on the row it is reported for.
     let cursor_cell_x: Option<usize> = if is_active && cursor_visible {
@@ -922,7 +937,7 @@ fn render_grid(
                         scratch.glyph = scratch
                             .glyph
                             .chars()
-                            .filter(|ch| !ch.is_control())
+                            .filter(|g| !g.is_control())
                             .collect();
                     }
                     scratch.text.push_str(&scratch.glyph);
@@ -1010,7 +1025,7 @@ fn render_grid(
                     let bx = offset_x + start as f64 * cell_w;
                     let ex = offset_x + (end + 1) as f64 * cell_w;
                     let sel_rect = Rect::new(bx, row_top, ex, row_bottom);
-                    painter.fill(&sel_rect, colors::BLUE).draw();
+                    painter.fill(&sel_rect, ch.selection).draw();
                 }
             }
 
@@ -1084,7 +1099,7 @@ fn render_grid(
                 stats.glyphs += 1;
 
                 let fg_color = if row_cursor_x == Some(cell.x) || cell.selected {
-                    colors::CRUST
+                    ch.crust
                 } else {
                     cell.fg
                 };
@@ -1119,7 +1134,7 @@ fn render_grid(
                     painter,
                     transform,
                     &entry.layout,
-                    &[Brush::Solid(colors::TEXT), Brush::Solid(fg_color)],
+                    &[Brush::Solid(ch.text), Brush::Solid(fg_color)],
                     true,
                 );
             }
@@ -1149,6 +1164,26 @@ mod tests {
         let terminal = Terminal::new(&TerminalConfig::default());
         terminal.engine().term.vt_write(text);
         terminal
+    }
+
+    #[test]
+    fn slash_commands_filter_by_their_first_word() {
+        let names = |query: &str| {
+            command_matches(query)
+                .iter()
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(""), vec!["help", "version", "ssh", "new"]);
+        assert_eq!(names("s"), vec!["ssh"]);
+        assert_eq!(names("SSH"), vec!["ssh"]);
+        // The host is an argument, not part of the match.
+        assert_eq!(names("ssh user@example.com"), vec!["ssh"]);
+        assert!(names("nope").is_empty());
+
+        assert_eq!(command_args("ssh user@example.com"), "user@example.com");
+        assert_eq!(command_args("  ssh   host  "), "host");
+        assert_eq!(command_args("ssh"), "");
     }
 
     /// Render one frame and report the grid pass's counters along with the
@@ -1184,6 +1219,52 @@ mod tests {
             .filter(|cmd| matches!(cmd, Command::Draw(_)))
             .count();
         (stats, draws)
+    }
+
+    /// The renderer takes foreground, cursor and palette back out of the engine,
+    /// so whatever the theme installs is what a pane actually paints with.
+    #[test]
+    fn theme_colors_reach_the_engine() {
+        let _guard = crate::theme::lock_for_tests();
+        let theme = crate::theme::set_active(crate::theme::DEFAULT_NAME);
+        let terminal = terminal_with(b"\r\n");
+        let mut guard = terminal.engine();
+        let eng = &mut *guard;
+        let snapshot = eng.render.update(&eng.term).expect("snapshot");
+        let colors = snapshot.colors().expect("colors");
+
+        assert_eq!(colors.foreground, theme.fg);
+        assert_eq!(colors.background, theme.bg);
+        assert_eq!(
+            colors.cursor.expect("the scheme sets a cursor colour"),
+            theme.cursor
+        );
+
+        let palette = eng.term.color_palette().expect("palette");
+        assert_eq!(palette.0[..16], theme.ansi[..], "the ANSI block is the scheme's");
+        assert_eq!(palette.0[4], theme.ansi[4]);
+        assert_eq!(palette.0[12], theme.ansi[12]);
+    }
+
+    /// Switching schemes has to reach the panes that are already running, not
+    /// only the ones created afterwards.
+    #[test]
+    fn a_scheme_switch_reaches_a_running_pane() {
+        let _guard = crate::theme::lock_for_tests();
+        crate::theme::set_active(crate::theme::DEFAULT_NAME);
+        let terminal = terminal_with(b"\r\n");
+        let dracula = crate::theme::resolve("dracula");
+
+        terminal.set_theme(dracula);
+
+        let mut guard = terminal.engine();
+        let eng = &mut *guard;
+        let colors = eng.render.update(&eng.term).expect("snapshot").colors().expect("colors");
+        assert_eq!(colors.background, dracula.bg);
+        assert_eq!(colors.foreground, dracula.fg);
+        let palette = eng.term.color_palette().expect("palette");
+        assert_eq!(palette.0[..16], dracula.ansi[..]);
+        crate::theme::set_active(crate::theme::DEFAULT_NAME);
     }
 
     #[test]
@@ -1246,6 +1327,9 @@ mod tests {
 
     #[test]
     fn batched_glyph_runs_match_per_cell_drawing() {
+        // The two passes below have to see the same font and scheme, and both
+        // are process-wide globals another test may be switching.
+        let _style = crate::theme::lock_for_tests();
         // Mixed content: several colours, a wide cell, CJK, spacing and a
         // selection, all of which split batches at different points.
         let terminal = terminal_with(
@@ -1254,8 +1338,9 @@ mod tests {
         );
 
         let mut fcx = FontContext::new();
-        ensure_symbol_font(&mut fcx);
+        register_bundled_fonts(&mut fcx);
         let mut lcx = LayoutContext::new();
+        let ch = chrome();
         let size = Size::new(800.0, 600.0);
         const CELL_W: f64 = 8.0;
         const CELL_H: f64 = 16.0;
@@ -1312,7 +1397,7 @@ mod tests {
                                     .ok()
                                     .flatten()
                                     .map(rgb_to_color)
-                                    .unwrap_or(colors::TEXT);
+                                    .unwrap_or(ch.text);
                                 let layout = glyph_entry(&mut lcx, &mut fcx, &text, FONT_SIZE);
                                 let transform = glyph_transform(
                                     &text,
@@ -1327,7 +1412,7 @@ mod tests {
                                     &mut painter,
                                     transform,
                                     &layout.layout,
-                                    &[Brush::Solid(colors::TEXT), Brush::Solid(fg)],
+                                    &[Brush::Solid(ch.text), Brush::Solid(fg)],
                                     true,
                                 );
                             }
@@ -1358,6 +1443,48 @@ mod tests {
                 reference.2
             );
         }
+    }
+
+    /// Blob identity of the font a family value actually resolves to.
+    fn resolved_font(
+        fcx: &mut FontContext,
+        lcx: &mut LayoutContext<BrushIndex>,
+        family: FontFamily<'static>,
+    ) -> u64 {
+        let mut builder = lcx.ranged_builder(fcx, "A", 1.0, true);
+        builder.push_default(StyleProperty::FontFamily(family));
+        builder.push_default(StyleProperty::FontSize(14.0));
+        let mut layout = builder.build("A");
+        layout.break_all_lines(None);
+        let run = layout
+            .lines()
+            .next()
+            .and_then(|line| line.items().next())
+            .and_then(|item| match item {
+                xilem::masonry::parley::layout::PositionedLayoutItem::GlyphRun(run) => Some(run),
+                _ => None,
+            })
+            .expect("the probe should shape a glyph run");
+        run.run().font().data.id()
+    }
+
+    #[test]
+    fn bundled_fonts_supply_the_default_family() {
+        // The head of `term_font_family` is only the default face if the bundled
+        // copy really lands in the collection: a machine without JetBrains Mono
+        // installed would otherwise keep rendering with Cascadia.
+        let mut fcx = FontContext::new();
+        register_bundled_fonts(&mut fcx);
+        assert!(fcx.collection.family_by_name("JetBrains Mono").is_some());
+        assert!(fcx.collection.family_by_name("Symbols Nerd Font Mono").is_some());
+
+        // Listing the name is not enough; the chain has to resolve to that face.
+        let mut lcx = LayoutContext::new();
+        assert_eq!(
+            resolved_font(&mut fcx, &mut lcx, term_font_family()),
+            resolved_font(&mut fcx, &mut lcx, FontFamily::named("JetBrains Mono")),
+            "the terminal fallback chain should resolve to the bundled JetBrains Mono"
+        );
     }
 
     #[test]
@@ -1438,11 +1565,52 @@ pub enum SettingsAction {
     ToggleRightSidebar,
     ToggleSingleInstance,
     OpenConfigDir,
+    /// The font list, built on demand because walking the system fonts is not
+    /// something to do at startup.
+    OpenFontPage,
+    /// The colour scheme list.
+    OpenThemePage,
+    /// The wgpu backend list.
+    OpenGpuPage,
+    /// The shell list.
+    OpenShellPage,
+    /// Leave a picker and go back to the settings rows.
+    Back,
+    /// Choose the `n`th font of `App::font_choices`.
+    PickFont(usize),
+    /// Choose the `n`th entry of [`crate::theme::THEMES`].
+    PickTheme(usize),
+    /// Choose the `n`th entry of [`crate::gpu::BACKENDS`].
+    PickGpu(usize),
+    /// Choose the `n`th entry of [`crate::shell::Shell::choices`].
+    PickShell(usize),
     Close,
     Quit,
 }
+/// Actions exposed by the `/` command palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandAction {
+    /// Show the help overlay.
+    Help,
+    /// Show the version overlay.
+    Version,
+    /// Open an SSH session in a new pane (`ssh <host>`).
+    Ssh,
+    /// New tab (in the active group's tab bar).
+    New,
+}
 
-/// Draw one line of UI text; returns its advance width.
+/// Which page of the settings overlay is showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsPage {
+    Main,
+    Font,
+    Theme,
+    Gpu,
+    Shell,
+}
+
+/// Draw one line of UI text in the interface font; returns its advance width.
 fn draw_ui_text(
     painter: &mut Painter<'_, Scene>,
     fcx: &mut FontContext,
@@ -1454,7 +1622,28 @@ fn draw_ui_text(
     color: Color,
     bold: bool,
 ) -> f64 {
-    let layout = ui_layout(lcx, fcx, text, size, bold);
+    draw_ui_text_in(
+        painter, fcx, lcx, text, x, baseline_y, size, color, bold, None,
+    )
+}
+
+/// [`draw_ui_text`] with the labels drawn in `chain` instead of the interface
+/// font — the font picker paints each row in the family it names, which is how
+/// a user recognises a face without applying it first.
+fn draw_ui_text_in(
+    painter: &mut Painter<'_, Scene>,
+    fcx: &mut FontContext,
+    lcx: &mut LayoutContext<xilem::masonry::core::BrushIndex>,
+    text: &str,
+    x: f64,
+    baseline_y: f64,
+    size: f32,
+    color: Color,
+    bold: bool,
+    chain: Option<&str>,
+) -> f64 {
+    let layout = ui_layout_in(lcx, fcx, text, size, bold, chain);
+    let ch = chrome();
 
     let ascent = layout
         .lines()
@@ -1464,7 +1653,7 @@ fn draw_ui_text(
         painter,
         Affine::translate((x, baseline_y - ascent)),
         &layout,
-        &[Brush::Solid(colors::TEXT), Brush::Solid(color)],
+        &[Brush::Solid(ch.text), Brush::Solid(color)],
         true,
     );
     layout.width() as f64
@@ -1498,18 +1687,20 @@ fn measure_text(
     ui_layout(lcx, fcx, text, size, bold).width() as f64
 }
 
-// Cache of overlay label layouts, keyed by text, size and weight.
+// Cache of overlay label layouts, keyed by text, size, weight and the family
+// chain they are drawn in (empty for the interface font).
 //
 // The settings panel paints a dozen labels per frame and repaints on every
 // pointer move, but the strings never change; each cache hit also serves the
-// measuring pass that centres a label.
-type UiTextCache = HashMap<(Rc<str>, u32, bool), Rc<Layout<BrushIndex>>>;
+// measuring pass that centres a label. The picker pages add one chain per row,
+// which is why the bound below is generous.
+type UiTextCache = HashMap<(Rc<str>, u32, bool, Rc<str>), Rc<Layout<BrushIndex>>>;
 
 thread_local! {
     static UI_TEXT: RefCell<UiTextCache> = RefCell::new(HashMap::new());
 }
 
-/// Build (or reuse) the layout of one overlay label.
+/// Build (or reuse) the layout of one overlay label in the interface font.
 fn ui_layout(
     lcx: &mut LayoutContext<BrushIndex>,
     fcx: &mut FontContext,
@@ -1517,12 +1708,33 @@ fn ui_layout(
     size: f32,
     bold: bool,
 ) -> Rc<Layout<BrushIndex>> {
-    let key = (Rc::<str>::from(text), size.to_bits(), bold);
+    ui_layout_in(lcx, fcx, text, size, bold, None)
+}
+
+/// Build (or reuse) the layout of one overlay label, in `chain` when given.
+fn ui_layout_in(
+    lcx: &mut LayoutContext<BrushIndex>,
+    fcx: &mut FontContext,
+    text: &str,
+    size: f32,
+    bold: bool,
+    chain: Option<&str>,
+) -> Rc<Layout<BrushIndex>> {
+    let key = (
+        Rc::<str>::from(text),
+        size.to_bits(),
+        bold,
+        Rc::<str>::from(chain.unwrap_or_default()),
+    );
     if let Some(layout) = UI_TEXT.with(|cache| cache.borrow().get(&key).map(Rc::clone)) {
         return layout;
     }
+    let family = match chain {
+        Some(chain) => FontFamily::Source(Cow::Owned(chain.to_string())),
+        None => ui_font_family(),
+    };
     let mut builder = lcx.ranged_builder(fcx, text, 1.0, true);
-    builder.push_default(StyleProperty::FontFamily(term_font_family()));
+    builder.push_default(StyleProperty::FontFamily(family));
     builder.push_default(StyleProperty::FontSize(size));
     if bold {
         builder.push_default(StyleProperty::FontWeight(FontWeight::BOLD));
@@ -1541,8 +1753,9 @@ fn ui_layout(
     layout
 }
 
-/// Cache bound for overlay labels: the panel has a fixed, small string set.
-const UI_TEXT_LIMIT: usize = 64;
+/// Cache bound for overlay labels: a fixed set of panel strings plus one
+/// preview per picker row.
+const UI_TEXT_LIMIT: usize = 1_024;
 
 /// Expand a hit rect by `margin` on all sides for easier clicking.
 fn inflate(rect: &HitRect, margin: f64) -> HitRect {
@@ -1561,9 +1774,10 @@ fn draw_chip(
     hovered: bool,
 ) {
     let chip = RoundedRect::new(rect.x, rect.y, rect.x + rect.width, rect.y + rect.height, 6.0);
-    let fill = if hovered { colors::SURFACE2 } else { colors::SURFACE0 };
+    let ch = chrome();
+    let fill = if hovered { ch.surface2 } else { ch.surface0 };
     painter.fill(&chip, fill).draw();
-    painter.stroke(&chip, &Stroke::new(1.0), colors::SURFACE1).draw();
+    painter.stroke(&chip, &Stroke::new(1.0), ch.surface1).draw();
 }
 
 /// One row of the settings overlay.
@@ -1580,6 +1794,309 @@ enum SettingsControl {
     Toggle { on: bool, action: SettingsAction },
     /// Plain action button.
     Button { text: &'static str, action: SettingsAction },
+    /// Opens a picker page; the chip shows the value in use.
+    Picker { text: String, action: SettingsAction },
+}
+
+// Geometry shared by the settings pages.
+const PAD: f64 = 18.0;
+const TITLE_H: f64 = 36.0;
+const ROW_H: f64 = 34.0;
+const FOOTER_H: f64 = 30.0;
+const CHIP_H: f64 = 22.0;
+/// Width of the rows page.
+const MAIN_W: f64 = 400.0;
+/// Width of a picker page. Family names such as
+/// `SauceCodePowerline Nerd Font Mono` need the room.
+const PICKER_W: f64 = 470.0;
+/// Rows a picker paints before the list starts scrolling. Also what the app
+/// clamps its scroll offset against.
+pub const PICKER_VISIBLE: usize = 9;
+
+/// The frame of one settings page: every page paints the same scrim, panel and
+/// header and only fills the middle differently.
+struct Panel {
+    left: f64,
+    right: f64,
+    /// Top edge of the first row.
+    y: f64,
+    /// Top edge of the footer line.
+    footer_y: f64,
+    ch: crate::theme::Chrome,
+}
+
+/// Whether `rect` is under the pointer.
+fn hovered(hover: Option<(f64, f64)>, rect: &HitRect) -> bool {
+    hover.is_some_and(|(x, y)| {
+        x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height
+    })
+}
+
+/// Paint the modal chrome, the header and the close (plus optional back) chip;
+/// `row_count` is the number of row slots the page is about to draw.
+///
+/// The hit rects land in `app.settings_items` so a click is tested against
+/// exactly what was painted.
+fn begin_panel(
+    painter: &mut Painter<'_, Scene>,
+    app: &mut App,
+    area: Size,
+    fcx: &mut FontContext,
+    lcx: &mut LayoutContext<xilem::masonry::core::BrushIndex>,
+    title: &str,
+    subtitle: &str,
+    width: f64,
+    row_count: usize,
+    back: bool,
+) -> Panel {
+    let ch = chrome();
+    let hover = app.hover_pos;
+
+    let panel_h = PAD + TITLE_H + row_count as f64 * ROW_H + FOOTER_H + PAD;
+    let panel_w = width.min((area.width - 16.0).max(280.0));
+    let px = ((area.width - panel_w) / 2.0).max(8.0);
+    let py = ((area.height - panel_h) / 2.0).max(8.0);
+    app.settings_panel = Some(HitRect::new(px, py, panel_w, panel_h));
+
+    // Scrim: dim the terminal behind the modal.
+    painter
+        .fill(&Rect::new(0.0, 0.0, area.width, area.height), ch.scrim)
+        .draw();
+
+    // Panel background + border.
+    let panel = RoundedRect::new(px, py, px + panel_w, py + panel_h, 10.0);
+    painter.fill(&panel, ch.base).draw();
+    painter.stroke(&panel, &Stroke::new(1.0), ch.surface1).draw();
+
+    let left = px + PAD;
+    let right = px + panel_w - PAD;
+
+    let title_baseline = py + PAD + 17.0;
+    let title_w = draw_ui_text(painter, fcx, lcx, title, left, title_baseline, 15.0, ch.text, true);
+    if !subtitle.is_empty() {
+        draw_ui_text(
+            painter,
+            fcx,
+            lcx,
+            subtitle,
+            left + title_w + 10.0,
+            title_baseline,
+            10.0,
+            ch.subtext,
+            false,
+        );
+    }
+
+    let chip_y = py + PAD;
+    let close_rect = HitRect::new(right - 28.0, chip_y, 28.0, CHIP_H);
+    draw_chip(painter, &close_rect, hovered(hover, &close_rect));
+    draw_ui_text_centered(
+        painter,
+        fcx,
+        lcx,
+        "×",
+        close_rect.x + close_rect.width / 2.0,
+        chip_y + CHIP_H / 2.0 + 4.5,
+        13.0,
+        ch.text,
+        false,
+    );
+    app.settings_items
+        .push((SettingsAction::Close, inflate(&close_rect, 2.0)));
+
+    if back {
+        let back_rect = HitRect::new(close_rect.x - 34.0, chip_y, 28.0, CHIP_H);
+        draw_chip(painter, &back_rect, hovered(hover, &back_rect));
+        draw_ui_text_centered(
+            painter,
+            fcx,
+            lcx,
+            "‹",
+            back_rect.x + back_rect.width / 2.0,
+            chip_y + CHIP_H / 2.0 + 4.5,
+            14.0,
+            ch.text,
+            false,
+        );
+        app.settings_items
+            .push((SettingsAction::Back, inflate(&back_rect, 2.0)));
+    }
+
+    Panel {
+        left,
+        right,
+        y: py + PAD + TITLE_H,
+        footer_y: py + PAD + TITLE_H + row_count as f64 * ROW_H,
+        ch,
+    }
+}
+
+/// The footer hint at the bottom of a page.
+fn end_panel(
+    painter: &mut Painter<'_, Scene>,
+    fcx: &mut FontContext,
+    lcx: &mut LayoutContext<xilem::masonry::core::BrushIndex>,
+    panel: &Panel,
+    hint: &str,
+) {
+    draw_ui_text(
+        painter,
+        fcx,
+        lcx,
+        hint,
+        panel.left,
+        panel.footer_y + FOOTER_H / 2.0 + 4.0,
+        11.0,
+        panel.ch.subtext,
+        false,
+    );
+}
+
+/// One row of a picker page, with whatever preview the page wants to carry.
+struct PickerItem {
+    /// The label, already the display form (a theme's name, a font's annotated
+    /// family).
+    text: String,
+    /// Whether this row is the value in use.
+    selected: bool,
+    /// Row ground override: the scheme page previews its own background.
+    bg: Option<Color>,
+    /// Label colour override, so a light scheme stays readable on a light row.
+    ink: Option<Color>,
+    /// Draw the label in this font chain instead of the interface font.
+    preview: Option<String>,
+    /// Small squares at the right edge (a scheme's ANSI block).
+    chips: Vec<Color>,
+}
+
+/// Paint a scrollable list of `items`, starting at `app.picker_scroll`, and
+/// register a `pick(index)` rect per visible row.
+fn render_picker_page(
+    painter: &mut Painter<'_, Scene>,
+    app: &mut App,
+    area: Size,
+    fcx: &mut FontContext,
+    lcx: &mut LayoutContext<xilem::masonry::core::BrushIndex>,
+    title: &str,
+    subtitle: &str,
+    items: &[PickerItem],
+    pick: fn(usize) -> SettingsAction,
+    hint: &str,
+) {
+    let visible = PICKER_VISIBLE.min(items.len().max(1));
+    let panel = begin_panel(
+        painter, app, area, fcx, lcx, title, subtitle, PICKER_W, visible, true,
+    );
+    let hover = app.hover_pos;
+    let ch = panel.ch;
+
+    // The offset is clamped here, so a list that shrank (a picker rebuilt after
+    // fonts were installed) cannot leave the view past its end.
+    let max_scroll = items.len().saturating_sub(visible);
+    if app.picker_scroll > max_scroll {
+        app.picker_scroll = max_scroll;
+    }
+    let start = app.picker_scroll;
+    let row_w = panel.right - panel.left;
+
+    // The keyboard selection starts on the entry in use, so the list opens with
+    // Enter meaning "keep this one" and the arrows have somewhere to walk from.
+    // The window follows, because the entry in use is often past the first page.
+    let cursor = app
+        .picker_cursor
+        .unwrap_or_else(|| items.iter().position(|item| item.selected).unwrap_or(0))
+        .min(items.len().saturating_sub(1));
+    app.picker_cursor = Some(cursor);
+    let start = if cursor < start {
+        cursor
+    } else if cursor >= start + visible {
+        cursor + 1 - visible
+    } else {
+        start
+    };
+    app.picker_scroll = start;
+
+    for (slot, index) in (start..(start + visible)).take(items.len().min(visible)).enumerate() {
+        let item = &items[index];
+        let y = panel.y + slot as f64 * ROW_H;
+        let rect = HitRect::new(panel.left, y, row_w, ROW_H);
+        let is_hover = hovered(hover, &rect);
+        let is_cursor = app.picker_cursor == Some(index);
+
+        // The row ground is the preview on the scheme page, the hover wash
+        // otherwise.
+        let ground = item
+            .bg
+            .or(if is_hover || is_cursor { Some(ch.surface0) } else { None });
+        if let Some(ground) = ground {
+            let card = RoundedRect::new(rect.x, rect.y + 2.0, rect.x + rect.width, rect.y + ROW_H - 2.0, 6.0);
+            painter.fill(&card, ground).draw();
+        }
+        if is_cursor {
+            // A caret at the row's edge, so the selection is visible even where
+            // the row paints its own ground.
+            let bar = RoundedRect::new(rect.x + 4.0, rect.y + 8.0, rect.x + 7.0, rect.y + ROW_H - 8.0, 1.5);
+            painter.fill(&bar, ch.accent).draw();
+        }
+        if item.selected {
+            let card = RoundedRect::new(rect.x, rect.y + 2.0, rect.x + rect.width, rect.y + ROW_H - 2.0, 6.0);
+            painter.stroke(&card, &Stroke::new(1.5), ch.accent).draw();
+        }
+
+        let ink = item.ink.unwrap_or(if item.selected { ch.accent } else { ch.text });
+        let label_x = rect.x + 10.0;
+        let baseline = y + ROW_H / 2.0 + 4.5;
+        let used = draw_ui_text_in(
+            painter,
+            fcx,
+            lcx,
+            &item.text,
+            label_x,
+            baseline,
+            13.0,
+            ink,
+            item.selected,
+            item.preview.as_deref(),
+        );
+
+        if !item.chips.is_empty() {
+            let side = 9.0;
+            let gap = 3.0;
+            let block = item.chips.len() as f64 * (side + gap) - gap;
+            let mut x = (rect.x + rect.width - 12.0 - block).max(label_x + used + 12.0);
+            for chip in item.chips.iter().take(8) {
+                let square = Rect::new(x, baseline - side + 2.0, x + side, baseline + 2.0);
+                painter.fill(&square, *chip).draw();
+                x += side + gap;
+            }
+        } else if item.selected {
+            draw_ui_text(
+                painter,
+                fcx,
+                lcx,
+                "使用中",
+                rect.x + rect.width - 58.0,
+                baseline,
+                11.0,
+                ch.accent,
+                true,
+            );
+        }
+
+        app.settings_items.push((pick(index), rect));
+    }
+
+    let footer = if items.len() > visible {
+        format!(
+            "{hint} · 第 {}–{} / {} 项",
+            start + 1,
+            (start + visible).min(items.len()),
+            items.len()
+        )
+    } else {
+        hint.to_string()
+    };
+    end_panel(painter, fcx, lcx, &panel, &footer);
 }
 
 /// Draw the settings modal over the whole terminal area.
@@ -1594,21 +2111,174 @@ pub fn render_settings_overlay(
     fcx: &mut FontContext,
     lcx: &mut LayoutContext<xilem::masonry::core::BrushIndex>,
 ) {
-    const PANEL_W: f64 = 400.0;
-    const PAD: f64 = 18.0;
-    const TITLE_H: f64 = 36.0;
-    const ROW_H: f64 = 34.0;
-    const FOOTER_H: f64 = 30.0;
-    const CHIP_H: f64 = 22.0;
+    app.settings_items.clear();
+    match app.settings_page {
+        SettingsPage::Main => render_main_page(painter, app, area, fcx, lcx),
+        SettingsPage::Font => {
+            if app.font_choices.is_empty() {
+                // Walking the system collection is not startup work: it is done
+                // the first time the list is asked for and kept for the session.
+                ensure_bundled_fonts(fcx);
+                app.font_choices = crate::fonts::list(fcx);
+            }
+            let items: Vec<PickerItem> = app
+                .font_choices
+                .iter()
+                .map(|choice| PickerItem {
+                    text: choice.label(),
+                    selected: choice.name == app.font_name,
+                    bg: None,
+                    ink: None,
+                    preview: Some(crate::fonts::chain_for(&choice.name)),
+                    chips: Vec::new(),
+                })
+                .collect();
+            render_picker_page(
+                painter,
+                app,
+                area,
+                fcx,
+                lcx,
+                "终端字体",
+                "MONOSPACE FONTS",
+                &items,
+                SettingsAction::PickFont,
+                "↑↓ 选择 · 回车 应用 · 滚轮 滚动 · Esc 返回",
+            );
+        }
+        SettingsPage::Theme => {
+            let items: Vec<PickerItem> = crate::theme::THEMES
+                .iter()
+                .map(|theme| {
+                    let chrome = theme.chrome();
+                    PickerItem {
+                        text: theme.label.to_string(),
+                        selected: theme.name == app.theme_name,
+                        bg: Some(chrome.crust),
+                        ink: Some(chrome.text),
+                        preview: None,
+                        chips: theme.ansi[..8].iter().map(|c| rgb_to_color(*c)).collect(),
+                    }
+                })
+                .collect();
+            render_picker_page(
+                painter,
+                app,
+                area,
+                fcx,
+                lcx,
+                "配色主题",
+                "COLOR SCHEMES",
+                &items,
+                SettingsAction::PickTheme,
+                "↑↓ 选择 · 回车 应用 · 滚轮 滚动 · Esc 返回",
+            );
+        }
+        SettingsPage::Gpu => {
+            // An unknown value in the file behaves like `auto`, which is what
+            // the selection should show.
+            let current = crate::gpu::normalized(&app.user_config.wgpu_backend);
+            let items: Vec<PickerItem> = crate::gpu::BACKENDS
+                .iter()
+                .map(|backend| PickerItem {
+                    text: format!("{}  ·  {}", backend.label, backend.detail),
+                    selected: backend.id == current,
+                    bg: None,
+                    ink: None,
+                    preview: None,
+                    chips: Vec::new(),
+                })
+                .collect();
+            render_picker_page(
+                painter,
+                app,
+                area,
+                fcx,
+                lcx,
+                "GPU 后端",
+                "RENDER BACKEND",
+                &items,
+                SettingsAction::PickGpu,
+                "↑↓ 选择 · 回车 保存（下次启动生效） · 滚轮 滚动 · Esc 返回",
+            );
+        }
+        SettingsPage::Shell => {
+            let current = app.shell_id.clone();
+            let items: Vec<PickerItem> = crate::shell::Shell::choices()
+                .iter()
+                .map(|shell| PickerItem {
+                    text: shell.label().to_string(),
+                    selected: shell.id() == current,
+                    bg: None,
+                    ink: None,
+                    preview: None,
+                    chips: Vec::new(),
+                })
+                .collect();
+            render_picker_page(
+                painter,
+                app,
+                area,
+                fcx,
+                lcx,
+                "Shell",
+                "SHELL",
+                &items,
+                SettingsAction::PickShell,
+                "↑↓ 选择 · 回车 应用 · 滚轮 滚动 · Esc 返回",
+            );
+        }
+    }
+}
 
-    let rows = [
+/// The rows page: font size and family, the colour scheme, the toggles.
+fn render_main_page(
+    painter: &mut Painter<'_, Scene>,
+    app: &mut App,
+    area: Size,
+    fcx: &mut FontContext,
+    lcx: &mut LayoutContext<xilem::masonry::core::BrushIndex>,
+) {
+    let scheme = crate::theme::resolve(&app.theme_name).label;
+    let rows = vec![
         SettingsRow {
             label: "字体大小",
             control: SettingsControl::FontStepper,
         },
         SettingsRow {
+            label: "终端字体",
+            control: SettingsControl::Picker {
+                text: app.font_name.clone(),
+                action: SettingsAction::OpenFontPage,
+            },
+        },
+        SettingsRow {
+            label: "配色主题",
+            control: SettingsControl::Picker {
+                text: scheme.to_string(),
+                action: SettingsAction::OpenThemePage,
+            },
+        },
+        SettingsRow {
+            label: "GPU 后端",
+            control: SettingsControl::Picker {
+                text: crate::gpu::label(&app.user_config.wgpu_backend).to_string(),
+                action: SettingsAction::OpenGpuPage,
+            },
+        },
+        SettingsRow {
+            label: "Shell",
+            control: SettingsControl::Picker {
+                text: crate::shell::Shell::normalized(&app.shell_id).label().to_string(),
+                action: SettingsAction::OpenShellPage,
+            },
+        },
+        SettingsRow {
             label: "左侧边栏",
-            control: SettingsControl::Toggle { on: app.show_sidebar, action: SettingsAction::ToggleSidebar },
+            control: SettingsControl::Toggle {
+                on: app.show_sidebar,
+                action: SettingsAction::ToggleSidebar,
+            },
         },
         SettingsRow {
             label: "右侧状态栏",
@@ -1626,85 +2296,41 @@ pub fn render_settings_overlay(
         },
         SettingsRow {
             label: "配置目录",
-            control: SettingsControl::Button { text: "打开", action: SettingsAction::OpenConfigDir },
+            control: SettingsControl::Button {
+                text: "打开",
+                action: SettingsAction::OpenConfigDir,
+            },
         },
         SettingsRow {
             label: "退出应用",
-            control: SettingsControl::Button { text: "退出", action: SettingsAction::Quit },
+            control: SettingsControl::Button {
+                text: "退出",
+                action: SettingsAction::Quit,
+            },
         },
     ];
 
-    app.settings_items.clear();
+    let count = rows.len();
+    let panel = begin_panel(
+        painter, app, area, fcx, lcx, "系统设置", "SYSTEM SETTINGS", MAIN_W, count, false,
+    );
     let hover = app.hover_pos;
+    let ch = panel.ch;
+    let row_w = panel.right - panel.left;
 
-    let panel_h = PAD + TITLE_H + rows.len() as f64 * ROW_H + FOOTER_H + PAD;
-    let px = ((area.width - PANEL_W) / 2.0).max(8.0);
-    let py = ((area.height - panel_h) / 2.0).max(8.0);
-    app.settings_panel = Some(HitRect::new(px, py, PANEL_W, panel_h));
-
-    // Scrim: dim the terminal behind the modal.
-    painter
-        .fill(&Rect::new(0.0, 0.0, area.width, area.height), Color::from_rgba8(0x11, 0x11, 0x1b, 0xb4))
-        .draw();
-
-    // Panel background + border.
-    let panel = RoundedRect::new(px, py, px + PANEL_W, py + panel_h, 10.0);
-    painter.fill(&panel, colors::BASE).draw();
-    painter.stroke(&panel, &Stroke::new(1.0), colors::SURFACE1).draw();
-
-    let content_left = px + PAD;
-    let content_right = px + PANEL_W - PAD;
-
-    // Header: title plus a close chip on the right.
-    let title_baseline = py + PAD + 17.0;
-    draw_ui_text(painter, fcx, lcx, "系统设置", content_left, title_baseline, 15.0, colors::TEXT, true);
-    let title_w = measure_text(fcx, lcx, "系统设置", 15.0, true);
-    draw_ui_text(
-        painter,
-        fcx,
-        lcx,
-        "SYSTEM SETTINGS",
-        content_left + title_w + 10.0,
-        title_baseline,
-        10.0,
-        colors::SUBTEXT,
-        false,
-    );
-
-    let close_w = 28.0;
-    let close_rect = HitRect::new(content_right - close_w, py + PAD, close_w, CHIP_H);
-    let close_hover = hover.map_or(false, |(hx, hy)| {
-        hx >= close_rect.x && hx <= close_rect.x + close_rect.width
-            && hy >= close_rect.y && hy <= close_rect.y + close_rect.height
-    });
-    draw_chip(painter, &close_rect, close_hover);
-    draw_ui_text_centered(
-        painter,
-        fcx,
-        lcx,
-        "×",
-        close_rect.x + close_rect.width / 2.0,
-        py + PAD + CHIP_H / 2.0 + 4.5,
-        13.0,
-        colors::TEXT,
-        false,
-    );
-    app.settings_items.push((SettingsAction::Close, inflate(&close_rect, 2.0)));
-
-    // Rows.
-    let mut y = py + PAD + TITLE_H;
-    for row in rows {
-        let row_rect = HitRect::new(content_left, y, content_right - content_left, ROW_H);
+    for (slot, row) in rows.into_iter().enumerate() {
+        let y = panel.y + slot as f64 * ROW_H;
+        let rect = HitRect::new(panel.left, y, row_w, ROW_H);
         let row_center_y = y + ROW_H / 2.0;
         draw_ui_text(
             painter,
             fcx,
             lcx,
             row.label,
-            row_rect.x + 10.0,
+            rect.x + 10.0,
             row_center_y + 4.5,
             13.0,
-            colors::TEXT,
+            ch.text,
             false,
         );
 
@@ -1713,88 +2339,85 @@ pub fn render_settings_overlay(
                 let chip_w = 26.0;
                 let value_w = 44.0;
                 let gap = 6.0;
-                let x0 = content_right - (chip_w * 2.0 + value_w + gap * 2.0);
+                let x0 = panel.right - (chip_w * 2.0 + value_w + gap * 2.0);
                 let chip_y = row_center_y - CHIP_H / 2.0;
 
                 let minus_rect = HitRect::new(x0, chip_y, chip_w, CHIP_H);
-                let minus_hover = hover.map_or(false, |(hx, hy)| {
-                    hx >= minus_rect.x && hx <= minus_rect.x + minus_rect.width
-                        && hy >= minus_rect.y && hy <= minus_rect.y + minus_rect.height
-                });
-                draw_chip(painter, &minus_rect, minus_hover);
+                draw_chip(painter, &minus_rect, hovered(hover, &minus_rect));
                 draw_ui_text_centered(
                     painter, fcx, lcx, "−", minus_rect.x + chip_w / 2.0, chip_y + CHIP_H / 2.0 + 4.5,
-                    13.0, colors::TEXT, false,
+                    13.0, ch.text, false,
                 );
                 app.settings_items.push((SettingsAction::FontMinus, inflate(&minus_rect, 2.0)));
 
                 let value = format!("{}", app.font_size.round() as i64);
                 draw_ui_text_centered(
                     painter, fcx, lcx, &value, x0 + chip_w + gap + value_w / 2.0,
-                    chip_y + CHIP_H / 2.0 + 4.5, 13.0, colors::BLUE, true,
+                    chip_y + CHIP_H / 2.0 + 4.5, 13.0, ch.accent, true,
                 );
 
                 let plus_x = x0 + chip_w + gap + value_w + gap;
                 let plus_rect = HitRect::new(plus_x, chip_y, chip_w, CHIP_H);
-                let plus_hover = hover.map_or(false, |(hx, hy)| {
-                    hx >= plus_rect.x && hx <= plus_rect.x + plus_rect.width
-                        && hy >= plus_rect.y && hy <= plus_rect.y + plus_rect.height
-                });
-                draw_chip(painter, &plus_rect, plus_hover);
+                draw_chip(painter, &plus_rect, hovered(hover, &plus_rect));
                 draw_ui_text_centered(
                     painter, fcx, lcx, "+", plus_rect.x + chip_w / 2.0, chip_y + CHIP_H / 2.0 + 4.5,
-                    13.0, colors::TEXT, false,
+                    13.0, ch.text, false,
                 );
                 app.settings_items.push((SettingsAction::FontPlus, inflate(&plus_rect, 2.0)));
             }
             SettingsControl::Toggle { on, action } => {
                 let chip_w = if on { 52.0 } else { 44.0 };
-                let chip_rect = HitRect::new(content_right - chip_w, row_center_y - CHIP_H / 2.0, chip_w, CHIP_H);
-                let chip_hover = hover.map_or(false, |(hx, hy)| {
-                    hx >= chip_rect.x && hx <= chip_rect.x + chip_rect.width
-                        && hy >= chip_rect.y && hy <= chip_rect.y + chip_rect.height
-                });
-                draw_chip(painter, &chip_rect, chip_hover);
+                let chip_rect =
+                    HitRect::new(panel.right - chip_w, row_center_y - CHIP_H / 2.0, chip_w, CHIP_H);
+                draw_chip(painter, &chip_rect, hovered(hover, &chip_rect));
                 let text = if on { "开启" } else { "关闭" };
                 draw_ui_text_centered(
                     painter, fcx, lcx, text,
                     chip_rect.x + chip_rect.width / 2.0, row_center_y + 4.5, 12.0,
-                    if on { colors::BLUE } else { colors::SUBTEXT }, false,
+                    if on { ch.accent } else { ch.subtext }, false,
                 );
                 app.settings_items.push((action, inflate(&chip_rect, 2.0)));
             }
             SettingsControl::Button { text, action } => {
                 let chip_w = 56.0;
-                let chip_rect = HitRect::new(content_right - chip_w, row_center_y - CHIP_H / 2.0, chip_w, CHIP_H);
-                let chip_hover = hover.map_or(false, |(hx, hy)| {
-                    hx >= chip_rect.x && hx <= chip_rect.x + chip_rect.width
-                        && hy >= chip_rect.y && hy <= chip_rect.y + chip_rect.height
-                });
-                draw_chip(painter, &chip_rect, chip_hover);
+                let chip_rect =
+                    HitRect::new(panel.right - chip_w, row_center_y - CHIP_H / 2.0, chip_w, CHIP_H);
+                draw_chip(painter, &chip_rect, hovered(hover, &chip_rect));
                 draw_ui_text_centered(
                     painter, fcx, lcx, text,
                     chip_rect.x + chip_rect.width / 2.0, row_center_y + 4.5, 12.0,
-                    colors::TEXT, false,
+                    ch.text, false,
+                );
+                app.settings_items.push((action, inflate(&chip_rect, 2.0)));
+            }
+            SettingsControl::Picker { text, action } => {
+                // The chip is as wide as the panel allows: family names are long.
+                let value_w = (row_w * 0.52).clamp(120.0, 260.0);
+                let chip_rect =
+                    HitRect::new(panel.right - value_w, row_center_y - CHIP_H / 2.0, value_w, CHIP_H);
+                draw_chip(painter, &chip_rect, hovered(hover, &chip_rect));
+                let shown = shorten(&text, 26);
+                let label_w = measure_text(fcx, lcx, &shown, 12.0, false);
+                let room = chip_rect.width - 20.0;
+                let origin = if label_w > room {
+                    chip_rect.x + 8.0
+                } else {
+                    chip_rect.x + (chip_rect.width - label_w) / 2.0
+                };
+                draw_ui_text(
+                    painter, fcx, lcx, &shown, origin, row_center_y + 4.0, 12.0,
+                    ch.accent, false,
+                );
+                draw_ui_text(
+                    painter, fcx, lcx, "▾", chip_rect.x + chip_rect.width - 14.0,
+                    row_center_y + 4.0, 11.0, ch.subtext, false,
                 );
                 app.settings_items.push((action, inflate(&chip_rect, 2.0)));
             }
         }
-
-        y += ROW_H;
     }
 
-    // Footer hint.
-    draw_ui_text(
-        painter,
-        fcx,
-        lcx,
-        "Esc 关闭 · 点击面板外部关闭",
-        content_left,
-        y + FOOTER_H / 2.0 + 4.0,
-        11.0,
-        colors::SUBTEXT,
-        false,
-    );
+    end_panel(painter, fcx, lcx, &panel, "Esc 关闭 · 点击面板外部关闭");
 }
 
 // ─── Activity bar: geometry, hover tooltip, close confirmation ───
@@ -1890,6 +2513,7 @@ pub fn render_sidebar_tooltip(
     const BODY_SIZE: f32 = 11.0;
     const MAX_TEXT: usize = 56;
 
+    let ch = chrome();
     let name = shorten(&tip.name, MAX_TEXT);
     let title = tip
         .title
@@ -1917,17 +2541,17 @@ pub fn render_sidebar_tooltip(
     let (x, y) = tooltip_origin(area, tip.group_index, box_h);
 
     let panel = RoundedRect::new(x, y, x + box_w, y + box_h, 6.0);
-    painter.fill(&panel, colors::SURFACE0).draw();
-    painter.stroke(&panel, &Stroke::new(1.0), colors::SURFACE1).draw();
+    painter.fill(&panel, ch.surface0).draw();
+    painter.stroke(&panel, &Stroke::new(1.0), ch.surface1).draw();
 
     let mut baseline = y + PAD_Y + 11.0;
-    draw_ui_text(painter, fcx, lcx, &name, x + PAD_X, baseline, NAME_SIZE, colors::TEXT, true);
+    draw_ui_text(painter, fcx, lcx, &name, x + PAD_X, baseline, NAME_SIZE, ch.text, true);
     baseline += LINE_H;
     if let Some(title) = &title {
-        draw_ui_text(painter, fcx, lcx, title, x + PAD_X, baseline, BODY_SIZE, colors::SUBTEXT, false);
+        draw_ui_text(painter, fcx, lcx, title, x + PAD_X, baseline, BODY_SIZE, ch.subtext, false);
         baseline += LINE_H;
     }
-    draw_ui_text(painter, fcx, lcx, &cwd, x + PAD_X, baseline, BODY_SIZE, colors::BLUE, false);
+    draw_ui_text(painter, fcx, lcx, &cwd, x + PAD_X, baseline, BODY_SIZE, ch.accent, false);
 }
 
 /// Draw the close-workspace confirmation over the terminal area.
@@ -1949,6 +2573,7 @@ pub fn render_confirm_overlay(
     const CHIP_H: f64 = 24.0;
     const CHIP_W: f64 = 64.0;
 
+    let ch = chrome();
     app.confirm_items.clear();
     let Some(index) = app.pending_group_close else {
         return;
@@ -1970,18 +2595,18 @@ pub fn render_confirm_overlay(
 
     // Scrim: dim the terminal behind the modal.
     painter
-        .fill(&Rect::new(0.0, 0.0, area.width, area.height), Color::from_rgba8(0x11, 0x11, 0x1b, 0xb4))
+        .fill(&Rect::new(0.0, 0.0, area.width, area.height), ch.scrim)
         .draw();
 
     let panel = RoundedRect::new(px, py, px + panel_w, py + panel_h, 10.0);
-    painter.fill(&panel, colors::BASE).draw();
-    painter.stroke(&panel, &Stroke::new(1.0), colors::SURFACE1).draw();
+    painter.fill(&panel, ch.base).draw();
+    painter.stroke(&panel, &Stroke::new(1.0), ch.surface1).draw();
 
     let content_left = px + PAD;
     let content_right = px + panel_w - PAD;
 
     // Header: title plus a close chip on the right (cancels).
-    draw_ui_text(painter, fcx, lcx, "关闭工作区", content_left, py + PAD + 17.0, 15.0, colors::TEXT, true);
+    draw_ui_text(painter, fcx, lcx, "关闭工作区", content_left, py + PAD + 17.0, 15.0, ch.text, true);
     let title_w = measure_text(fcx, lcx, "关闭工作区", 15.0, true);
     draw_ui_text(
         painter,
@@ -1991,7 +2616,7 @@ pub fn render_confirm_overlay(
         content_left + title_w + 10.0,
         py + PAD + 17.0,
         10.0,
-        colors::SUBTEXT,
+        ch.subtext,
         false,
     );
 
@@ -2009,7 +2634,7 @@ pub fn render_confirm_overlay(
         close_rect.x + close_rect.width / 2.0,
         py + PAD + 15.5,
         13.0,
-        colors::TEXT,
+        ch.text,
         false,
     );
     app.confirm_items.push((ConfirmAction::Cancel, inflate(&close_rect, 2.0)));
@@ -2025,7 +2650,7 @@ pub fn render_confirm_overlay(
         content_left,
         body_y + 15.0,
         13.0,
-        colors::TEXT,
+        ch.text,
         false,
     );
     draw_ui_text(
@@ -2036,7 +2661,7 @@ pub fn render_confirm_overlay(
         content_left,
         body_y + 33.0,
         11.0,
-        colors::SUBTEXT,
+        ch.subtext,
         false,
     );
 
@@ -2058,7 +2683,7 @@ pub fn render_confirm_overlay(
         cancel_rect.x + cancel_rect.width / 2.0,
         chip_y + CHIP_H / 2.0 + 4.5,
         12.0,
-        colors::TEXT,
+        ch.text,
         false,
     );
     app.confirm_items.push((ConfirmAction::Cancel, inflate(&cancel_rect, 2.0)));
@@ -2093,6 +2718,752 @@ pub fn render_confirm_overlay(
     );
     app.confirm_items.push((ConfirmAction::Confirm, inflate(&confirm_rect, 2.0)));
 }
+// ─── Command palette (`/`) ───
+//
+// Typing `/` opens a small palette listing the built-in slash commands; the
+// matched commands are filtered live as the user types. Enter runs the
+// highlighted row, Esc closes. The palette is modal: while it is open every
+// key and click is swallowed.
+//
+// One entry of the palette: its command text and the action it runs.
+pub(crate) struct CommandEntry {
+    pub(crate) name: &'static str,
+    pub(crate) detail: &'static str,
+    pub(crate) action: CommandAction,
+}
+
+pub(crate) const COMMANDS: [CommandEntry; 4] = [
+    CommandEntry { name: "help", detail: "Show the shortcut reference", action: CommandAction::Help },
+    CommandEntry { name: "version", detail: "Show the amux version", action: CommandAction::Version },
+    CommandEntry { name: "ssh", detail: "Manage saved hosts and connect", action: CommandAction::Ssh },
+    CommandEntry { name: "new", detail: "Open a new tab in this workspace", action: CommandAction::New },
+];
+
+/// The rows the palette currently shows, matching the typed prefix.
+///
+/// Only the first word selects the command, so `/ssh user@host` still matches
+/// the `ssh` row and keeps `user@host` as the command's argument.
+pub(crate) fn command_matches(input: &str) -> Vec<&'static CommandEntry> {
+    let q = input
+        .trim()
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    COMMANDS
+        .iter()
+        .filter(|c| q.is_empty() || c.name.starts_with(&q))
+        .collect()
+}
+
+/// The argument text after the command word (`/ssh host` → `host`).
+pub(crate) fn command_args(input: &str) -> &str {
+    let trimmed = input.trim();
+    match trimmed.split_once(char::is_whitespace) {
+        Some((_, rest)) => rest.trim(),
+        None => "",
+    }
+}
+
+/// Draw the command palette over the whole terminal area.
+///
+/// `app.command_items` is filled with each visible row's action + rect so a
+/// click can be hit-tested by `App::handle_mouse_down`.
+pub fn render_command_overlay(
+    painter: &mut Painter<'_, Scene>,
+    app: &mut App,
+    area: Size,
+    fcx: &mut FontContext,
+    lcx: &mut LayoutContext<BrushIndex>,
+) {
+    app.command_items.clear();
+    app.settings_panel = None;
+
+    // `/help` and `/version` open a read-only panel over the palette.
+    if app.show_command_help {
+        render_command_info_panel(painter, app, area, fcx, lcx, "帮助 · /help", &help_lines());
+        return;
+    }
+    if app.show_command_version {
+        render_command_info_panel(painter, app, area, fcx, lcx, "版本 · /version", &version_lines());
+        return;
+    }
+
+    let ch = chrome();
+    let _hover = app.hover_pos;
+    let matches = command_matches(&app.command_input);
+    if app.command_cursor >= matches.len() {
+        app.command_cursor = 0;
+    }
+
+    // Query line + the listed rows + a footer hint.
+    let list_h = matches.len() as f64 * ROW_H;
+    let panel_h = PAD + TITLE_H + ROW_H + list_h + FOOTER_H + PAD;
+    let panel_w = 460.0f64.min((area.width - 16.0).max(280.0));
+    let px = ((area.width - panel_w) / 2.0).max(8.0);
+    let py = ((area.height - panel_h) / 2.0).max(8.0);
+
+    // Scrim: dim the terminal behind the modal.
+    painter
+        .fill(&Rect::new(0.0, 0.0, area.width, area.height), ch.scrim)
+        .draw();
+
+    // Panel background + border.
+    let panel = RoundedRect::new(px, py, px + panel_w, py + panel_h, 10.0);
+    painter.fill(&panel, ch.base).draw();
+    painter.stroke(&panel, &Stroke::new(1.0), ch.surface1).draw();
+
+    let left = px + PAD;
+
+    // Title + the current query line.
+    let title_baseline = py + PAD + 17.0;
+    draw_ui_text(painter, fcx, lcx, "命令", left, title_baseline, 15.0, ch.text, true);
+    draw_ui_text(
+        painter, fcx, lcx, "COMMAND PALETTE", left + 46.0, title_baseline, 10.0, ch.subtext, false,
+    );
+
+    // The query field: a chip showing `/` + the typed text and a caret.
+    let query_y = py + PAD + TITLE_H - 4.0;
+    let query_rect = HitRect::new(left, query_y, panel_w - PAD * 2.0, CHIP_H + 6.0);
+    draw_chip(painter, &query_rect, false);
+    let shown = format!("/{}", app.command_input);
+    let shown_w = draw_ui_text(
+        painter, fcx, lcx, &shown, query_rect.x + 10.0,
+        query_rect.y + CHIP_H / 2.0 + 8.0, 13.0, ch.text, false,
+    );
+    // A small caret block at the end of the query.
+    let caret = RoundedRect::new(
+        query_rect.x + 10.0 + shown_w + 2.0,
+        query_rect.y + 7.0,
+        query_rect.x + 10.0 + shown_w + 5.0,
+        query_rect.y + CHIP_H - 1.0,
+        1.5,
+    );
+    painter.fill(&caret, ch.accent).draw();
+
+    // The matching command rows.
+    let row_y0 = query_y + CHIP_H + 8.0;
+    for (i, entry) in matches.iter().enumerate() {
+        let y = row_y0 + i as f64 * ROW_H;
+        let rect = HitRect::new(left, y, panel_w - PAD * 2.0, ROW_H - 4.0);
+        let selected = i == app.command_cursor;
+        if selected {
+            let row = RoundedRect::new(rect.x, rect.y, rect.x + rect.width, rect.y + rect.height, 6.0);
+            painter.fill(&row, ch.surface1).draw();
+        }
+        draw_ui_text(
+            painter, fcx, lcx, entry.name, rect.x + 12.0,
+            rect.y + rect.height / 2.0 + 5.0, 13.0,
+            if selected { ch.accent } else { ch.text }, true,
+        );
+        let name_w = measure_text(fcx, lcx, entry.name, 13.0, true);
+        draw_ui_text(
+            painter, fcx, lcx, entry.detail, rect.x + 12.0 + name_w + 16.0,
+            rect.y + rect.height / 2.0 + 5.0, 11.0, ch.subtext, false,
+        );
+        app.command_items.push((entry.action, inflate(&rect, 2.0)));
+    }
+
+    // Footer hint.
+    let footer_y = py + PAD + TITLE_H + ROW_H + list_h + FOOTER_H * 0.4;
+    draw_ui_text(
+        painter, fcx, lcx, "输入过滤 · ↑↓ 选择 · 回车 执行 · Esc 关闭",
+        left, footer_y, 10.0, ch.subtext, false,
+    );
+}
+
+/// Rows of the `/help` panel: the shortcut reference.
+fn help_lines() -> Vec<String> {
+    [
+        "Ctrl+B 前缀：c/% 下分屏 · d/\"/n/p 切 pane · x 关 pane · r 回写提示",
+        "Ctrl+B，t 新建标签 · w 关标签 · b 收起边栏",
+        "Ctrl+T / Ctrl+W 新建/关闭标签 · Ctrl+Tab 切换标签",
+        "Ctrl+N 新建工作区 · Ctrl+1…9 切换工作区",
+        "Ctrl+D / Ctrl+Shift+D 右分屏 / 下分屏",
+        "Ctrl+Alt+方向键 按方向切换 pane",
+        "Ctrl+= / Ctrl+- / Ctrl+0 字号加/减/复位",
+        "Ctrl+, 设置 · Ctrl+V 粘贴 · Ctrl+K 回到实时提示符",
+        "Ctrl+Click 打开链接 · Shift+PgUp/PgDn 翻页",
+        "在空提示符输入 / 打开命令面板",
+        "/ssh 管理主机（分组、端口、私钥、口令、导入） · /ssh user@host 直连",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Rows of the `/version` panel.
+fn version_lines() -> Vec<String> {
+    vec![
+        format!("amux {}", env!("CARGO_PKG_VERSION")),
+        "终端引擎: Ghostty (libghostty-vt 0.2.2)".to_string(),
+        "渲染: Xilem + Vello (wgpu)".to_string(),
+        "许可证: MIT".to_string(),
+    ]
+}
+
+/// Draw a read-only text panel (help / version) over the terminal area.
+fn render_command_info_panel(
+    painter: &mut Painter<'_, Scene>,
+    app: &mut App,
+    area: Size,
+    fcx: &mut FontContext,
+    lcx: &mut LayoutContext<BrushIndex>,
+    title: &str,
+    lines: &[String],
+) {
+    let ch = chrome();
+    let _hover = app.hover_pos;
+    let body_h = lines.len() as f64 * 22.0;
+    let panel_h = PAD + TITLE_H + body_h + FOOTER_H + PAD;
+    let panel_w = 440.0f64.min((area.width - 16.0).max(280.0));
+    let px = ((area.width - panel_w) / 2.0).max(8.0);
+    let py = ((area.height - panel_h) / 2.0).max(8.0);
+
+    painter
+        .fill(&Rect::new(0.0, 0.0, area.width, area.height), ch.scrim)
+        .draw();
+    let panel = RoundedRect::new(px, py, px + panel_w, py + panel_h, 10.0);
+    painter.fill(&panel, ch.base).draw();
+    painter.stroke(&panel, &Stroke::new(1.0), ch.surface1).draw();
+
+    let title_baseline = py + PAD + 17.0;
+    draw_ui_text(painter, fcx, lcx, title, px + PAD, title_baseline, 15.0, ch.text, true);
+
+    let mut y = py + PAD + TITLE_H + 6.0;
+    for line in lines {
+        draw_ui_text(painter, fcx, lcx, line, px + PAD, y, 12.0, ch.text, false);
+        y += 22.0;
+    }
+
+    let footer_y = py + PAD + TITLE_H + body_h + FOOTER_H * 0.4;
+    draw_ui_text(painter, fcx, lcx, "任意键关闭", px + PAD, footer_y, 10.0, ch.subtext, false);
+}
+
+// ─── SSH manager (`/ssh`) ───
+
+/// Which screen of the SSH manager is showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SshMode {
+    /// The host tree, with a live filter.
+    Browse,
+    /// Multi-field host form (name, host, port, user, private key).
+    HostForm,
+    /// Private-key picker opened from the host form.
+    KeyPicker,
+    /// Masked password / key-passphrase form for one host.
+    Password,
+    /// Master-password screen for the credential vault.
+    Unlock,
+}
+
+impl SshMode {
+    fn label(self) -> &'static str {
+        match self {
+            SshMode::Browse => "HOSTS",
+            SshMode::HostForm => "HOST",
+            SshMode::KeyPicker => "KEY",
+            SshMode::Password => "PASSWORD",
+            SshMode::Unlock => "VAULT",
+        }
+    }
+}
+
+/// Vertical step of one host-form field (label and chip on one line).
+const FORM_ROW_H: f64 = CHIP_H + 12.0;
+/// Width of the form's label column.
+const FORM_LABEL_W: f64 = 46.0;
+
+/// Mask a secret for display: one bullet per character.
+fn masked(text: &str) -> String {
+    "•".repeat(text.chars().count())
+}
+
+/// Draw the SSH manager over the terminal area.
+///
+/// `app.ssh_items` is filled with each visible host row's path + rect so a
+/// click can be hit-tested by `App::handle_mouse_down`.
+pub fn render_ssh_overlay(
+    painter: &mut Painter<'_, Scene>,
+    app: &mut App,
+    area: Size,
+    fcx: &mut FontContext,
+    lcx: &mut LayoutContext<BrushIndex>,
+) {
+    app.ssh_items.clear();
+    app.ssh_form_items.clear();
+    app.ssh_key_items.clear();
+    app.settings_panel = None;
+    app.command_items.clear();
+
+    let ch = chrome();
+    let mode = app.ssh_mode;
+    let filter = if mode == SshMode::Browse {
+        app.ssh_input.clone()
+    } else {
+        String::new()
+    };
+    let entries = app.ssh_store.entries(&filter);
+    let hosts = app.ssh_store.visible_hosts(&filter);
+    if app.ssh_cursor >= hosts.len() {
+        app.ssh_cursor = hosts.len().saturating_sub(1);
+    }
+
+    let visible = PICKER_VISIBLE.min(entries.len().max(1));
+    let error_h = if app.ssh_error.is_some() { 20.0 } else { 0.0 };
+    // Rows each screen's body needs.
+    let key_rows = app.ssh_keys.len() + 1; // row 0 clears the key
+    let panel_h = match mode {
+        SshMode::Browse => {
+            PAD + TITLE_H + CHIP_H + 10.0 + visible as f64 * ROW_H + error_h + FOOTER_H + PAD
+        }
+        SshMode::HostForm => {
+            PAD
+                + TITLE_H
+                + 24.0
+                + crate::ssh::HostField::ALL.len() as f64 * FORM_ROW_H
+                + error_h
+                + FOOTER_H
+                + PAD
+        }
+        SshMode::KeyPicker => {
+            PAD
+                + TITLE_H
+                + 24.0
+                + PICKER_VISIBLE.min(key_rows) as f64 * ROW_H
+                + error_h
+                + FOOTER_H
+                + PAD
+        }
+        SshMode::Password | SshMode::Unlock => {
+            PAD + TITLE_H + 24.0 + CHIP_H + 12.0 + error_h + FOOTER_H + PAD
+        }
+    };
+    let panel_w = 620.0f64.min((area.width - 16.0).max(300.0));
+    let px = ((area.width - panel_w) / 2.0).max(8.0);
+    let py = ((area.height - panel_h) / 2.0).max(8.0);
+
+    painter
+        .fill(&Rect::new(0.0, 0.0, area.width, area.height), ch.scrim)
+        .draw();
+    let panel = RoundedRect::new(px, py, px + panel_w, py + panel_h, 10.0);
+    painter.fill(&panel, ch.base).draw();
+    painter.stroke(&panel, &Stroke::new(1.0), ch.surface1).draw();
+
+    let left = px + PAD;
+    let right = px + panel_w - PAD;
+    let title_baseline = py + PAD + 17.0;
+    draw_ui_text(painter, fcx, lcx, "SSH", left, title_baseline, 15.0, ch.text, true);
+    draw_ui_text(
+        painter,
+        fcx,
+        lcx,
+        mode.label(),
+        left + 38.0,
+        title_baseline,
+        10.0,
+        ch.subtext,
+        false,
+    );
+
+    // Vault state, right-aligned in the title row.
+    let vault_text = if app.ssh_key.is_some() {
+        "🔓 已解锁"
+    } else if app.ssh_store.has_vault() {
+        "🔒 已锁定"
+    } else {
+        "🔒 未设置主密码"
+    };
+    let vault_w = measure_text(fcx, lcx, vault_text, 10.0, false);
+    draw_ui_text(
+        painter,
+        fcx,
+        lcx,
+        vault_text,
+        right - vault_w,
+        title_baseline,
+        10.0,
+        if app.ssh_key.is_some() { ch.accent } else { ch.subtext },
+        false,
+    );
+
+    let footer = match mode {
+        SshMode::Browse => {
+            "↑↓ 选择 · 回车 连接 · Ctrl+N 新增 · Ctrl+E 编辑 · Ctrl+P 口令 · Ctrl+D 删除 · Ctrl+I 导入 · Esc 关闭"
+        }
+        SshMode::HostForm => "Tab/↑↓ 切换字段 · Ctrl+K 选择私钥 · 回车 保存 · Esc 返回",
+        SshMode::KeyPicker => "↑↓ 选择 · 回车 应用 · Esc 返回",
+        SshMode::Password => "回车 保存密码/私钥口令 · Esc 返回",
+        SshMode::Unlock => "回车 解锁（首次使用则设置主密码） · Esc 返回",
+    };
+    let footer_y = py + panel_h - PAD - 4.0;
+    draw_ui_text(painter, fcx, lcx, footer, left, footer_y, 10.0, ch.subtext, false);
+
+    if let Some(error) = &app.ssh_error {
+        let y = py + panel_h - PAD - FOOTER_H - 16.0;
+        draw_ui_text(
+            painter,
+            fcx,
+            lcx,
+            &shorten(error, 78),
+            left,
+            y,
+            10.0,
+            Color::from_rgba8(0xe6, 0x6d, 0x6d, 0xff),
+            false,
+        );
+    }
+
+    if mode == SshMode::Browse {
+        // The filter field.
+        let query_y = py + PAD + TITLE_H - 2.0;
+        let query_rect = HitRect::new(left, query_y, panel_w - PAD * 2.0, CHIP_H + 2.0);
+        draw_chip(painter, &query_rect, false);
+        let shown = if app.ssh_input.is_empty() {
+            "筛选主机…".to_string()
+        } else {
+            app.ssh_input.clone()
+        };
+        draw_ui_text(
+            painter,
+            fcx,
+            lcx,
+            &shown,
+            query_rect.x + 10.0,
+            query_rect.y + CHIP_H / 2.0 + 8.0,
+            12.0,
+            if app.ssh_input.is_empty() { ch.subtext } else { ch.text },
+            false,
+        );
+
+        // Keep the selected host on screen.
+        let selected_entry = hosts
+            .get(app.ssh_cursor)
+            .and_then(|path| entries.iter().position(|entry| entry.path() == path));
+        let max_scroll = entries.len().saturating_sub(visible);
+        if let Some(index) = selected_entry {
+            if index < app.ssh_scroll {
+                app.ssh_scroll = index;
+            } else if index >= app.ssh_scroll + visible {
+                app.ssh_scroll = index + 1 - visible;
+            }
+        }
+        app.ssh_scroll = app.ssh_scroll.min(max_scroll);
+
+        let rows_y = query_y + CHIP_H + 8.0;
+        for (slot, index) in (app.ssh_scroll..(app.ssh_scroll + visible))
+            .take(entries.len().saturating_sub(app.ssh_scroll))
+            .enumerate()
+        {
+            let entry = &entries[index];
+            let y = rows_y + slot as f64 * ROW_H;
+            let rect = HitRect::new(left, y, panel_w - PAD * 2.0, ROW_H - 3.0);
+            let is_selected = !entry.is_group()
+                && hosts.get(app.ssh_cursor).map(|p| p.as_str()) == Some(entry.path());
+
+            if is_selected {
+                let row = RoundedRect::new(rect.x, rect.y, rect.x + rect.width, rect.y + rect.height, 6.0);
+                painter.fill(&row, ch.surface1).draw();
+                let bar = RoundedRect::new(rect.x + 3.0, rect.y + 5.0, rect.x + 6.0, rect.y + rect.height - 5.0, 1.5);
+                painter.fill(&bar, ch.accent).draw();
+            }
+
+            let indent = 8.0 + (crate::ssh::depth(entry.path()) as f64) * 16.0;
+            let baseline = rect.y + rect.height / 2.0 + 4.5;
+            if entry.is_group() {
+                let name = format!("{}/", crate::ssh::leaf(entry.path()));
+                draw_ui_text(
+                    painter,
+                    fcx,
+                    lcx,
+                    &name,
+                    rect.x + indent,
+                    baseline,
+                    12.0,
+                    ch.subtext,
+                    true,
+                );
+            } else {
+                let name = crate::ssh::leaf(entry.path());
+                draw_ui_text(
+                    painter,
+                    fcx,
+                    lcx,
+                    name,
+                    rect.x + indent,
+                    baseline,
+                    12.0,
+                    if is_selected { ch.accent } else { ch.text },
+                    is_selected,
+                );
+                let summary = app.ssh_store.summary(entry.path());
+                let summary = shorten(&summary, 52);
+                let summary_w = measure_text(fcx, lcx, &summary, 10.0, false);
+                draw_ui_text(
+                    painter,
+                    fcx,
+                    lcx,
+                    &summary,
+                    rect.x + rect.width - summary_w - 14.0,
+                    baseline - 1.0,
+                    10.0,
+                    ch.subtext,
+                    false,
+                );
+                app.ssh_items.push((entry.path().to_string(), inflate(&rect, 2.0)));
+            }
+        }
+
+        if entries.is_empty() {
+            let y = rows_y + ROW_H;
+            let hint = if app.ssh_store.hosts.is_empty() {
+                "还没有主机：Ctrl+N 新增，Ctrl+I 导入 ~/.ssh/config"
+            } else {
+                "没有匹配的主机"
+            };
+            draw_ui_text(painter, fcx, lcx, hint, left + 12.0, y, 12.0, ch.subtext, false);
+        }
+    } else if mode == SshMode::HostForm {
+        // The field form: one label + chip per connection setting.
+        let form = &app.ssh_form;
+        let intro = match &form.editing {
+            Some(path) => format!("编辑 {} · 名称固定，端口和私钥可留空", shorten(path, 44)),
+            None => "新建主机 · 端口留空用 22，私钥留空用 agent/默认密钥".to_string(),
+        };
+        let intro_y = py + PAD + TITLE_H + 14.0;
+        draw_ui_text(painter, fcx, lcx, &intro, left, intro_y, 11.0, ch.subtext, false);
+
+        let fields_y = py + PAD + TITLE_H + 24.0;
+        let focused = form.focused();
+        let mut hits: Vec<(usize, HitRect)> = Vec::new();
+        for (index, field) in crate::ssh::HostField::ALL.iter().enumerate() {
+            let y = fields_y + index as f64 * FORM_ROW_H;
+            let is_focused = *field == focused;
+            draw_ui_text(
+                painter,
+                fcx,
+                lcx,
+                field.label(),
+                left,
+                y + CHIP_H / 2.0 + 4.0,
+                11.0,
+                if is_focused { ch.accent } else { ch.subtext },
+                is_focused,
+            );
+
+            let chip = HitRect::new(
+                left + FORM_LABEL_W,
+                y,
+                panel_w - PAD * 2.0 - FORM_LABEL_W,
+                CHIP_H + 2.0,
+            );
+            draw_chip(painter, &chip, false);
+            if is_focused {
+                let ring =
+                    RoundedRect::new(chip.x, chip.y, chip.x + chip.width, chip.y + chip.height, 6.0);
+                painter.stroke(&ring, &Stroke::new(1.5), ch.accent).draw();
+            }
+
+            let value = form.field(*field);
+            let editable = form.is_editable(*field);
+            // A password is shown as bullets; the key path and empty fields get
+            // a two-space pad so the caret never lands under the chip border.
+            let is_password = *field == crate::ssh::HostField::Password;
+            let shown = if value.is_empty() {
+                if is_focused {
+                    format!("  {}", field.placeholder())
+                } else {
+                    field.placeholder().to_string()
+                }
+            } else if *field == crate::ssh::HostField::Key {
+                format!("  {}", shorten(value, 66))
+            } else if is_password {
+                format!("  {}", masked(value))
+            } else {
+                value.to_string()
+            };
+            let color = if !editable || value.is_empty() {
+                ch.subtext
+            } else {
+                ch.text
+            };
+            draw_ui_text(
+                painter,
+                fcx,
+                lcx,
+                &shown,
+                chip.x + 8.0,
+                chip.y + CHIP_H / 2.0 + 8.0,
+                12.0,
+                color,
+                false,
+            );
+
+            if is_focused && editable {
+                let field = *field;
+                let value = form.field(field);
+                let cursor_pos = form.cursor(field);
+                // Measure the same string the chip draws: for the key and
+                // password fields that is the bullets/truncated text with a
+                // two-space pad, so the caret stays under the drawn glyphs.
+                let pad_w = measure_text(fcx, lcx, "  ", 12.0, false);
+                let has_pad = field == crate::ssh::HostField::Key
+                    || field == crate::ssh::HostField::Password
+                    || value.is_empty();
+                let byte = value
+                    .char_indices()
+                    .nth(cursor_pos)
+                    .map(|(b, _)| b)
+                    .unwrap_or(value.len());
+                let prefix = &value[..byte];
+                // For a password, every typed char shows as one bullet, so the
+                // caret width scales with the masked prefix too.
+                let prefix_text = if field == crate::ssh::HostField::Password {
+                    masked(prefix)
+                } else {
+                    prefix.to_string()
+                };
+                let prefix_width = measure_text(fcx, lcx, &prefix_text, 12.0, false);
+                let caret_x = chip.x + 8.0
+                    + if has_pad { pad_w } else { 0.0 }
+                    + prefix_width;
+                let caret = RoundedRect::new(
+                    caret_x,
+                    chip.y + 5.0,
+                    caret_x + 3.0,
+                    chip.y + CHIP_H - 2.0,
+                    1.5,
+                );
+                painter.fill(&caret, ch.accent).draw();
+            }
+            hits.push((index, inflate(&chip, 2.0)));
+        }
+        app.ssh_form_items.extend(hits);
+    } else if mode == SshMode::KeyPicker {
+        // Private keys found in ~/.ssh; row 0 clears the field.
+        let intro = if app.ssh_keys.is_empty() {
+            "~/.ssh 里没有找到私钥，可在表单里手动输入路径".to_string()
+        } else {
+            format!("~/.ssh 中找到 {} 个私钥", app.ssh_keys.len())
+        };
+        let intro_y = py + PAD + TITLE_H + 14.0;
+        draw_ui_text(painter, fcx, lcx, &intro, left, intro_y, 11.0, ch.subtext, false);
+
+        let rows_y = py + PAD + TITLE_H + 24.0;
+        let rows_total = app.ssh_keys.len() + 1;
+        let visible_keys = PICKER_VISIBLE.min(rows_total);
+        let start = app
+            .ssh_key_cursor
+            .saturating_sub(visible_keys.saturating_sub(1));
+        let end = (start + visible_keys).min(rows_total);
+        let mut hits: Vec<(usize, HitRect)> = Vec::new();
+        for index in start..end {
+            let y = rows_y + (index - start) as f64 * ROW_H;
+            let rect = HitRect::new(left, y, panel_w - PAD * 2.0, ROW_H - 3.0);
+            let selected = index == app.ssh_key_cursor;
+            if selected {
+                let row =
+                    RoundedRect::new(rect.x, rect.y, rect.x + rect.width, rect.y + rect.height, 6.0);
+                painter.fill(&row, ch.surface1).draw();
+                let bar = RoundedRect::new(
+                    rect.x + 3.0,
+                    rect.y + 5.0,
+                    rect.x + 6.0,
+                    rect.y + rect.height - 5.0,
+                    1.5,
+                );
+                painter.fill(&bar, ch.accent).draw();
+            }
+            let baseline = rect.y + rect.height / 2.0 + 4.5;
+            if let Some(key) = index.checked_sub(1).and_then(|i| app.ssh_keys.get(i)) {
+                draw_ui_text(
+                    painter,
+                    fcx,
+                    lcx,
+                    crate::ssh::leaf(key),
+                    rect.x + 12.0,
+                    baseline,
+                    12.0,
+                    if selected { ch.accent } else { ch.text },
+                    selected,
+                );
+                let detail = shorten(key, 46);
+                let detail_w = measure_text(fcx, lcx, &detail, 10.0, false);
+                draw_ui_text(
+                    painter,
+                    fcx,
+                    lcx,
+                    &detail,
+                    rect.x + rect.width - detail_w - 14.0,
+                    baseline - 1.0,
+                    10.0,
+                    ch.subtext,
+                    false,
+                );
+            } else {
+                draw_ui_text(
+                    painter,
+                    fcx,
+                    lcx,
+                    "不指定（使用 ssh 默认 / agent 密钥）",
+                    rect.x + 12.0,
+                    baseline,
+                    12.0,
+                    if selected { ch.accent } else { ch.subtext },
+                    selected,
+                );
+            }
+            hits.push((index, inflate(&rect, 2.0)));
+        }
+        app.ssh_key_items.extend(hits);
+    } else {
+        // One-line secret form: label, masked input, caret.
+        let label = match mode {
+            SshMode::Password => match &app.ssh_target {
+                Some(target) => format!("为 {target} 设置密码/私钥口令"),
+                None => "设置密码/私钥口令".to_string(),
+            },
+            SshMode::Unlock => {
+                if app.ssh_store.has_vault() {
+                    "输入主密码解锁存储".to_string()
+                } else {
+                    "首次使用：设置主密码（请牢记，无法找回）".to_string()
+                }
+            }
+            _ => String::new(),
+        };
+        let label_y = py + PAD + TITLE_H + 14.0;
+        draw_ui_text(painter, fcx, lcx, &label, left, label_y, 12.0, ch.text, false);
+
+        let input_y = py + PAD + TITLE_H + 24.0;
+        let input_rect = HitRect::new(left, input_y, panel_w - PAD * 2.0, CHIP_H + 2.0);
+        draw_chip(painter, &input_rect, false);
+        let shown = masked(&app.ssh_input);
+        draw_ui_text(
+            painter,
+            fcx,
+            lcx,
+            &shown,
+            input_rect.x + 10.0,
+            input_rect.y + CHIP_H / 2.0 + 8.0,
+            12.0,
+            if app.ssh_input.is_empty() { ch.subtext } else { ch.text },
+            false,
+        );
+
+        // A caret at the end of what was typed.
+        let used = measure_text(fcx, lcx, &shown, 12.0, false);
+        let caret = RoundedRect::new(
+            input_rect.x + 10.0 + used + 2.0,
+            input_rect.y + 6.0,
+            input_rect.x + 10.0 + used + 5.0,
+            input_rect.y + CHIP_H - 2.0,
+            1.5,
+        );
+        painter.fill(&caret, ch.accent).draw();
+    }
+}
+
 
 
 
