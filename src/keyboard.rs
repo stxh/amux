@@ -89,21 +89,43 @@ pub fn handle_key_input(app: &mut App, key: &str, ctrl: bool, alt: bool, shift: 
                 SshMode::KeyPicker => app.move_ssh_key_cursor(1),
                 _ => {}
             },
+            "left" if app.ssh_mode == SshMode::HostForm && ctrl && shift && !alt => {
+                app.ssh_form_cursor_word_extend(-1)
+            }
+            "left" if app.ssh_mode == SshMode::HostForm && shift && !alt => {
+                app.ssh_form_cursor_extend(-1)
+            }
             "left" if app.ssh_mode == SshMode::HostForm && ctrl && !alt && !shift => {
                 app.ssh_form_cursor_word(-1)
             }
             "left" if app.ssh_mode == SshMode::HostForm => app.ssh_form_cursor(-1),
+            "right" if app.ssh_mode == SshMode::HostForm && ctrl && shift && !alt => {
+                app.ssh_form_cursor_word_extend(1)
+            }
+            "right" if app.ssh_mode == SshMode::HostForm && shift && !alt => {
+                app.ssh_form_cursor_extend(1)
+            }
             "right" if app.ssh_mode == SshMode::HostForm && ctrl && !alt && !shift => {
                 app.ssh_form_cursor_word(1)
             }
             "right" if app.ssh_mode == SshMode::HostForm => app.ssh_form_cursor(1),
+            "home" if app.ssh_mode == SshMode::HostForm && shift => {
+                app.ssh_form_home_extend()
+            }
             "home" if app.ssh_mode == SshMode::HostForm => app.ssh_form_home(),
+            "end" if app.ssh_mode == SshMode::HostForm && shift => app.ssh_form_end_extend(),
             "end" if app.ssh_mode == SshMode::HostForm => app.ssh_form_end(),
+            "backspace" if app.ssh_mode == SshMode::HostForm && ctrl && !alt => {
+                app.ssh_form_delete_word(false)
+            }
             "backspace" => match app.ssh_mode {
                 SshMode::HostForm => app.ssh_form_backspace(),
                 SshMode::KeyPicker => {}
                 _ => app.ssh_input_backspace(),
             },
+            "delete" if app.ssh_mode == SshMode::HostForm && ctrl && !alt => {
+                app.ssh_form_delete_word(true)
+            }
             "delete" if app.ssh_mode == SshMode::HostForm => app.ssh_form_delete(),
             "space" | " " => match app.ssh_mode {
                 SshMode::HostForm => { let _ = app.ssh_form_insert(" "); }
@@ -128,6 +150,56 @@ pub fn handle_key_input(app: &mut App, key: &str, ctrl: bool, alt: bool, shift: 
                 SshMode::Password | SshMode::Unlock => app.ssh_secret_paste(),
                 _ => {}
             },
+            // Standard text-editing shortcuts for the host form. Masonry only
+            // turns Ctrl+V into ClipboardPaste; the rest arrive as keys.
+            _ if app.ssh_mode == SshMode::HostForm
+                && ctrl
+                && !alt
+                && !shift
+                && key.eq_ignore_ascii_case("a") =>
+            {
+                app.ssh_form_select_all()
+            }
+            _ if app.ssh_mode == SshMode::HostForm
+                && ctrl
+                && !alt
+                && !shift
+                && key.eq_ignore_ascii_case("c") =>
+            {
+                app.ssh_form_copy()
+            }
+            _ if app.ssh_mode == SshMode::HostForm
+                && ctrl
+                && !alt
+                && !shift
+                && key.eq_ignore_ascii_case("x") =>
+            {
+                app.ssh_form_cut()
+            }
+            _ if app.ssh_mode == SshMode::HostForm
+                && ctrl
+                && !alt
+                && !shift
+                && key.eq_ignore_ascii_case("z") =>
+            {
+                app.ssh_form_undo()
+            }
+            _ if app.ssh_mode == SshMode::HostForm
+                && ctrl
+                && !alt
+                && shift
+                && key.eq_ignore_ascii_case("z") =>
+            {
+                app.ssh_form_redo()
+            }
+            _ if app.ssh_mode == SshMode::HostForm
+                && ctrl
+                && !alt
+                && !shift
+                && key.eq_ignore_ascii_case("y") =>
+            {
+                app.ssh_form_redo()
+            }
             // Host list commands only make sense on the tree.
             _ if app.ssh_mode == SshMode::Browse && ctrl && !alt && key == "n" => {
                 app.ssh_new_host_form()
