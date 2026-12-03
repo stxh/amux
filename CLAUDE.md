@@ -32,6 +32,11 @@ First build of `libghostty-vt-sys` clones the pinned Ghostty commit and compiles
 
 Building `libghostty-vt-sys` needs the MSVC environment: run cargo from a Developer Command Prompt (`call vcvars64.bat`), otherwise `cc-rs` fails with "cannot open windows.h".
 
+Windows installer: `installer/amux.wxs` is a WiX v5 MSI (per-user, installs to
+`%LOCALAPPDATA%\Programs\amux`, no UAC). `installer/package.ps1` builds the
+release exe, the MSI and a portable zip into `dist/` (gitignored). Details and
+the WiX quirks worth knowing are in `installer/README.md`.
+
 ## GPU backend selection (Windows)
 
 Xilem asks wgpu for `Backends::default()`, which enables D3D12, Vulkan and

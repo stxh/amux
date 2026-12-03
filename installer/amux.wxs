@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  amux Windows installer (MSI), built with the WiX Toolset v5 CLI.
+
+  Build (see installer/README.md, or just run installer/package.ps1):
+    wix build installer/amux.wxs -arch x64 \
+        -d SourceExe=dist/amux.exe -d SourceIcon=assets/icon.ico \
+        -d Version=0.9.0 -o dist/amux-0.9.0-win64.msi
+  where dist/amux.exe is the llvm-strip'ed release binary (~6.7 MB instead of 19 MB).
+
+  The package installs per user (no UAC prompt) into
+  %LOCALAPPDATA%\Programs\amux, which matches where amux keeps its state
+  (%APPDATA%\amux), so nothing machine-wide is touched.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+
+  <Package
+      Name="amux"
+      Manufacturer="StXh"
+      Version="$(var.Version)"
+      UpgradeCode="546EFAC1-A322-4CE4-A6ED-6340B593F801"
+      Scope="perUser"
+      Compressed="yes">
+
+    <!--
+      Windows Installer still registers the product in HKLM when this per-user
+      package is installed silently (`msiexec /qn` runs in the elevated service
+      context); `ALLUSERS=2` + `MSIINSTALLPERUSER=1` do not change that, and
+      msiexec drops MSIINSTALLPERUSER for a LUA-capable package. Files,
+      shortcuts and PATH are all per-user and the uninstall is clean either way;
+      the leftover machine-wide uninstall record is noted in installer/README.md.
+    -->
+
+    <MajorUpgrade
+        AllowSameVersionUpgrades="yes"
+        DowngradeErrorMessage="已安装更高版本的 amux，请先卸载后再安装此版本。" />
+
+    <!--
+      No Windows-version launch condition: Windows Installer reports VersionNT
+      as 6.3 whenever its process is not manifested for Windows 10, so a
+      VersionNT >= 1000 check rejects valid machines. amux targets Windows 10+
+      in practice; that is documented, not enforced here.
+    -->
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="app.ico" SourceFile="$(var.SourceIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="app.ico" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPCOMMENTS" Value="Ghostty 终端引擎 + Xilem/Vello GPU 渲染的终端复用器" />
+
+    <!-- %LOCALAPPDATA%\Programs\amux : per-user install location -->
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="amux" />
+      </Directory>
+    </StandardDirectory>
+
+    <!-- Start menu folder -->
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ProgramMenuDir" Name="amux" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <Feature Id="MainFeature" Title="amux" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentGroupRef Id="Shortcuts" />
+      <ComponentGroupRef Id="ShellIntegration" />
+    </Feature>
+
+    <!-- The executable itself. -->
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="AppExe" Guid="860ED49A-48DC-4701-A4E7-8CC42EC97C34">
+        <File Id="amux.exe" Source="$(var.SourceExe)" Name="amux.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="Shortcuts">
+      <!-- Start menu shortcut -->
+      <Component Id="StartMenuShortcut" Directory="ProgramMenuDir"
+                 Guid="1F25A7E8-5578-43B9-82E0-3D0D73285A06">
+        <Shortcut Id="StartMenuLnk"
+                  Name="amux"
+                  Description="amux 终端复用器"
+                  Target="[INSTALLFOLDER]amux.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="app.ico" />
+        <RegistryValue Root="HKCU" Key="Software\amux" Name="StartMenuShortcut"
+                       Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="RemoveProgramMenuDir" On="uninstall" />
+      </Component>
+
+      <!-- Desktop shortcut -->
+      <Component Id="DesktopShortcut" Directory="DesktopFolder"
+                 Guid="66583EFC-E489-46A0-B8DD-FDD9BF7EB8CB">
+        <Shortcut Id="DesktopLnk"
+                  Name="amux"
+                  Description="amux 终端复用器"
+                  Target="[INSTALLFOLDER]amux.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="app.ico" />
+        <RegistryValue Root="HKCU" Key="Software\amux" Name="DesktopShortcut"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="ShellIntegration">
+      <!-- Append the install dir to the user's PATH so `amux` works in shells. -->
+      <Component Id="UserPath" Directory="INSTALLFOLDER"
+                 Guid="39D71E87-E150-4E81-90ED-FFD8242D02A9">
+        <Environment Id="UserPathEnv"
+                     Name="PATH"
+                     Value="[INSTALLFOLDER]"
+                     Permanent="no"
+                     Part="last"
+                     Action="set"
+                     System="no" />
+        <RegistryValue Root="HKCU" Key="Software\amux" Name="UserPath"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+  </Package>
+</Wix>
