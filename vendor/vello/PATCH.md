@@ -1,7 +1,7 @@
 # Vendored Vello 0.8.0
 
 This is an unmodified copy of the `vello` 0.8.0 crate from crates.io except for
-one change in `src/lib.rs`, described below.
+the changes described below.
 
 ## Why
 
@@ -37,6 +37,14 @@ The diff is:
 +            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
              num_init_threads: None,
 ```
+
+## Lint cleanup
+
+`src/scene.rs` carried five `#[expect(single_use_lifetimes)]` attributes around
+methods with a single lifetime. The upstream false positive
+([rust-lang/rust#129255](https://github.com/rust-lang/rust/issues/129255)) has
+since been fixed, so the expectations became unfulfilled and every build
+printed five warnings. The attributes were removed; no code changed.
 
 ## Removing the patch
 

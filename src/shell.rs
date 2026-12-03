@@ -80,7 +80,8 @@ impl Shell {
     }
 
     /// Whether the shell belongs to the Windows family (cmd / PowerShell /
-    /// pwsh / Git Bash), which the spawn path selects through `ComSpec`.
+    /// pwsh / Git Bash). Only the platform test needs this predicate.
+    #[cfg(test)]
     pub fn is_windows_shell(&self) -> bool {
         matches!(
             self,

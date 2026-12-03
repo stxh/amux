@@ -24,6 +24,12 @@ mod terminal_view;
 mod theme;
 mod vault;
 
+// `rustix` is declared only to unify its `std` feature with rustix-openpty on
+// Unix (see Cargo.toml); referencing it keeps Cargo's unused-dependency lint
+// quiet without pulling the crate into the Windows build.
+#[cfg(unix)]
+use rustix as _;
+
 #[cfg(target_os = "windows")]
 pub mod win_util {
     use std::ffi::c_void;

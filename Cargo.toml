@@ -14,7 +14,6 @@ xilem = { git = "https://github.com/linebender/xilem" }
 portable-pty = "0.8"
 # Logging
 log = "0.4"
-env_logger = "0.11"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # Accessibility (used by custom widgets)
 accesskit = "0.24"
@@ -49,8 +48,11 @@ getrandom = "0.2"
 zeroize = { version = "1", features = ["derive"] }
 
 # Force std feature for rustix 0.38 which rustix-openpty disables, causing
-# type mismatch between rustix::fd::OwnedFd and std::os::fd::OwnedFd.
-rustix = "0.38"
+# type mismatch between rustix::fd::OwnedFd and std::os::fd::OwnedFd. This is a
+# Unix-only PTY concern; the crate is referenced in main.rs so Cargo does not
+# report it as an unused dependency.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "0.38", features = ["std"] }
 
 [build-dependencies]
 embed-resource = "=3.0.11"
