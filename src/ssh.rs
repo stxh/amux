@@ -202,7 +202,37 @@ pub struct HostForm {
     /// [`HostField::index`]. Editing inserts/removes *here*, so the caret can
     /// sit anywhere in a field — not just at its tail.
     cursors: [usize; HostField::ALL.len()],
+    /// Anchor of the focused field's selection, in char indices. `None` when
+    /// nothing is selected; the caret is the other end of the range.
+    anchor: Option<usize>,
+    /// Snapshots taken before edits, oldest first (Ctrl+Z).
+    undo: Vec<FormSnapshot>,
+    /// Snapshots popped by undo, available again for redo (Ctrl+Y).
+    redo: Vec<FormSnapshot>,
+    /// Kind of the last edit, so a run of typing or repeated Backspace undoes
+    /// as one step instead of one character at a time.
+    last_edit: Option<EditKind>,
 }
+
+/// A field's text and caret before an edit.
+#[derive(Debug, Clone)]
+struct FormSnapshot {
+    field: HostField,
+    text: String,
+    cursor: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    Insert,
+    Backspace,
+    Delete,
+    /// Multi-character insert (paste); never coalesced with typing.
+    Paste,
+    /// Cut or any edit that should always be its own undo step.
+    Other,
+}
+
 
 
 impl HostForm {
@@ -228,6 +258,10 @@ impl HostForm {
             editing: Some(host.path.clone()),
             focus: HostField::Host.index(),
             cursors: [0; HostField::ALL.len()],
+            anchor: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            last_edit: None,
         };
         form.sync_cursors();
         form
@@ -277,9 +311,9 @@ impl HostForm {
         self.cursors[field.index()].min(self.field(field).chars().count())
     }
 
-    /// Insert `text` at the caret and move the caret past it. Only the
-    /// character kinds a field accepts are kept (port digits, no spaces except
-    /// in the key path, control characters dropped).
+    /// Insert `text` at the caret, replacing the selection, and move the caret
+    /// past it. Only the character kinds a field accepts are kept (port digits,
+    /// no spaces except in the key path, control characters dropped).
     ///
     /// Returns `true` when anything was actually injected into the field.
     pub fn insert(&mut self, text: &str) -> bool {
@@ -309,38 +343,56 @@ impl HostForm {
         if accepted.is_empty() {
             return false;
         }
-        let pos = self.cursor(field);
+        // A paste is its own undo step; typing coalesces into one.
+        let kind = if accepted.chars().count() > 1 {
+            EditKind::Paste
+        } else {
+            EditKind::Insert
+        };
+        self.snapshot(kind);
+        let (start, end) = self.selection().unwrap_or_else(|| {
+            let pos = self.cursor(field);
+            (pos, pos)
+        });
         let mut chars: Vec<char> = self.field(field).chars().collect();
-        let space = 300usize.saturating_sub(chars.len());
-        chars.splice(pos..pos, accepted.chars().take(space));
-        let new: String = chars.into_iter().collect();
-        self.cursors[field.index()] = pos + accepted.chars().count().min(space);
-        *self.field_mut(field) = new;
-        crate::app::__debug_log(&format!("ssh insert: field={} pos={} text={:?}", field.label(), pos, self.field(field)));
-        crate::app::__debug_log(&format!("ssh insert: cursors={:?}", self.cursors));
+        let room = 300usize.saturating_sub(chars.len().saturating_sub(end - start));
+        let take = accepted.chars().count().min(room);
+        chars.splice(start..end, accepted.chars().take(take));
+        *self.field_mut(field) = chars.into_iter().collect();
+        self.cursors[field.index()] = start + take;
+        self.anchor = None;
+        crate::app::__debug_log(&format!("ssh insert: field={} pos={} text={:?}", field.label(), start, self.field(field)));
         true
     }
 
-    /// Delete the char before the caret (Backspace).
+    /// Delete the selection, or the char before the caret (Backspace).
     pub fn backspace(&mut self) {
         let field = self.focused();
         if !self.is_editable(field) {
+            return;
+        }
+        if self.delete_selection(EditKind::Backspace) {
             return;
         }
         let pos = self.cursor(field);
         if pos == 0 {
             return;
         }
+        self.snapshot(EditKind::Backspace);
         let mut chars: Vec<char> = self.field(field).chars().collect();
         chars.remove(pos - 1);
         *self.field_mut(field) = chars.into_iter().collect();
         self.cursors[field.index()] = pos - 1;
+        self.anchor = None;
     }
 
-    /// Delete the char at the caret (Delete).
+    /// Delete the selection, or the char at the caret (Delete).
     pub fn delete_forward(&mut self) {
         let field = self.focused();
         if !self.is_editable(field) {
+            return;
+        }
+        if self.delete_selection(EditKind::Delete) {
             return;
         }
         let pos = self.cursor(field);
@@ -348,39 +400,239 @@ impl HostForm {
         if pos >= chars.len() {
             return;
         }
+        self.snapshot(EditKind::Delete);
         chars.remove(pos);
         *self.field_mut(field) = chars.into_iter().collect();
+        self.anchor = None;
+    }
+
+    /// Delete the word before (Ctrl+Backspace) or after (Ctrl+Delete) the caret.
+    pub fn delete_word(&mut self, forward: bool) {
+        let field = self.focused();
+        if !self.is_editable(field) {
+            return;
+        }
+        let kind = if forward {
+            EditKind::Delete
+        } else {
+            EditKind::Backspace
+        };
+        if self.delete_selection(kind) {
+            return;
+        }
+        let chars: Vec<char> = self.field(field).chars().collect();
+        let len = chars.len();
+        let pos = self.cursor(field);
+        let (start, end) = if forward {
+            let mut end = pos;
+            while end < len && chars[end].is_whitespace() {
+                end += 1;
+            }
+            while end < len && !chars[end].is_whitespace() {
+                end += 1;
+            }
+            (pos, end)
+        } else {
+            let mut start = pos;
+            while start > 0 && chars[start - 1].is_whitespace() {
+                start -= 1;
+            }
+            while start > 0 && !chars[start - 1].is_whitespace() {
+                start -= 1;
+            }
+            (start, pos)
+        };
+        if start == end {
+            return;
+        }
+        self.snapshot(kind);
+        let mut chars = chars;
+        chars.drain(start..end);
+        *self.field_mut(field) = chars.into_iter().collect();
+        self.cursors[field.index()] = start;
+        self.anchor = None;
+    }
+
+    /// The focused field's selection as a normalized `(start, end)` char range.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let anchor = self.anchor?;
+        let caret = self.cursor(self.focused());
+        let (start, end) = if anchor <= caret {
+            (anchor, caret)
+        } else {
+            (caret, anchor)
+        };
+        (start < end).then_some((start, end))
+    }
+
+    /// Select the whole focused field (Ctrl+A).
+    pub fn select_all(&mut self) {
+        let field = self.focused();
+        if !self.is_editable(field) {
+            return;
+        }
+        self.anchor = Some(0);
+        self.cursors[field.index()] = self.field(field).chars().count();
+        self.last_edit = None;
+    }
+
+    /// The selected text of the focused field, if any (Ctrl+C).
+    pub fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection()?;
+        Some(
+            self.field(self.focused())
+                .chars()
+                .skip(start)
+                .take(end - start)
+                .collect(),
+        )
+    }
+
+    /// Remove the selection (Ctrl+X); returns whether there was one.
+    pub fn cut(&mut self) -> bool {
+        self.delete_selection(EditKind::Other)
+    }
+
+    /// Undo the last edit; returns whether anything changed.
+    pub fn undo(&mut self) -> bool {
+        let Some(snap) = self.undo.pop() else {
+            return false;
+        };
+        self.push_redo_current();
+        self.restore(snap);
+        true
+    }
+
+    /// Redo the last undone edit; returns whether anything changed.
+    pub fn redo(&mut self) -> bool {
+        let Some(snap) = self.redo.pop() else {
+            return false;
+        };
+        let field = self.focused();
+        self.undo.push(FormSnapshot {
+            field,
+            text: self.field(field).to_string(),
+            cursor: self.cursor(field),
+        });
+        self.restore(snap);
+        true
+    }
+
+    fn push_redo_current(&mut self) {
+        let field = self.focused();
+        self.redo.push(FormSnapshot {
+            field,
+            text: self.field(field).to_string(),
+            cursor: self.cursor(field),
+        });
+    }
+
+    fn restore(&mut self, snap: FormSnapshot) {
+        self.focus = snap.field.index();
+        *self.field_mut(snap.field) = snap.text;
+        self.cursors[snap.field.index()] = snap.cursor;
+        self.anchor = None;
+        self.last_edit = None;
+    }
+
+    /// Record the focused field before an edit. Consecutive edits of the same
+    /// kind (typing, repeated Backspace) collapse into one undo step.
+    fn snapshot(&mut self, kind: EditKind) {
+        let coalesce = !matches!(kind, EditKind::Paste | EditKind::Other)
+            && self.last_edit == Some(kind);
+        if coalesce {
+            return;
+        }
+        let field = self.focused();
+        self.undo.push(FormSnapshot {
+            field,
+            text: self.field(field).to_string(),
+            cursor: self.cursor(field),
+        });
+        if self.undo.len() > 200 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.last_edit = Some(kind);
+    }
+
+    /// Remove the selected range and put the caret at its start.
+    fn delete_selection(&mut self, kind: EditKind) -> bool {
+        let field = self.focused();
+        if !self.is_editable(field) {
+            return false;
+        }
+        let Some((start, end)) = self.selection() else {
+            return false;
+        };
+        self.snapshot(kind);
+        let mut chars: Vec<char> = self.field(field).chars().collect();
+        chars.drain(start..end);
+        *self.field_mut(field) = chars.into_iter().collect();
+        self.cursors[field.index()] = start;
+        self.anchor = None;
+        true
     }
 
     /// Move the caret `delta` chars, clamped to the field.
     pub fn move_cursor(&mut self, delta: i32) {
+        self.move_cursor_by(delta, false);
+    }
+
+    /// Move the caret `delta` chars while extending the selection (Shift+←/→).
+    pub fn move_cursor_extend(&mut self, delta: i32) {
+        self.move_cursor_by(delta, true);
+    }
+
+    fn move_cursor_by(&mut self, delta: i32, extend: bool) {
         let field = self.focused();
         if !self.is_editable(field) {
             return;
         }
         let len = self.field(field).chars().count();
         let next = self.cursor(field) as i32 + delta;
-        self.cursors[field.index()] = next.clamp(0, len as i32) as usize;
+        self.set_caret(next.clamp(0, len as i32) as usize, extend);
     }
 
-    /// Put the caret at the start (Home) or end (End) of the focused field.
+    /// Put the caret at the start (Home) of the focused field.
     pub fn home(&mut self) {
-        let field = self.focused();
-        if self.is_editable(field) {
-            self.cursors[field.index()] = 0;
-        }
+        self.set_caret(0, false);
+    }
+
+    /// Extend the selection to the start of the field (Shift+Home).
+    pub fn home_extend(&mut self) {
+        self.set_caret(0, true);
     }
 
     /// Put the caret at the end (End) of the focused field.
     pub fn end(&mut self) {
         let field = self.focused();
         if self.is_editable(field) {
-            self.cursors[field.index()] = self.field(field).chars().count();
+            let len = self.field(field).chars().count();
+            self.set_caret(len, false);
+        }
+    }
+
+    /// Extend the selection to the end of the field (Shift+End).
+    pub fn end_extend(&mut self) {
+        let field = self.focused();
+        if self.is_editable(field) {
+            let len = self.field(field).chars().count();
+            self.set_caret(len, true);
         }
     }
 
     /// Move the caret one word. `delta` positive moves right, negative left.
     pub fn move_cursor_word(&mut self, delta: i32) {
+        self.move_cursor_word_by(delta, false);
+    }
+
+    /// Move the caret one word while extending the selection (Ctrl+Shift+←/→).
+    pub fn move_cursor_word_extend(&mut self, delta: i32) {
+        self.move_cursor_word_by(delta, true);
+    }
+
+    fn move_cursor_word_by(&mut self, delta: i32, extend: bool) {
         let field = self.focused();
         if !self.is_editable(field) {
             return;
@@ -405,7 +657,26 @@ impl HostForm {
                 pos -= 1;
             }
         }
-        self.cursors[field.index()] = pos;
+        self.set_caret(pos, extend);
+    }
+
+    /// Move the caret, optionally extending the selection from its anchor.
+    /// A plain move drops the selection and breaks an undo run.
+    fn set_caret(&mut self, pos: usize, extend: bool) {
+        let field = self.focused();
+        if !self.is_editable(field) {
+            return;
+        }
+        let len = self.field(field).chars().count();
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.cursor(field));
+            }
+        } else {
+            self.anchor = None;
+        }
+        self.cursors[field.index()] = pos.min(len);
+        self.last_edit = None;
     }
 
     /// Move focus by `delta`, skipping the fixed name field on edits.
@@ -418,6 +689,8 @@ impl HostForm {
             }
         }
         self.focus = index as usize;
+        self.anchor = None;
+        self.last_edit = None;
     }
 
     /// Focus a field by index; ignored when that field is read-only.
@@ -426,6 +699,8 @@ impl HostForm {
             if self.is_editable(*field) {
                 self.focus = index;
                 self.cursors[field.index()] = self.field(*field).chars().count();
+                self.anchor = None;
+                self.last_edit = None;
             }
         }
     }
@@ -1364,6 +1639,58 @@ mod tests {
         form.focus_next(1);
         assert_eq!(form.focused(), HostField::Host);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_form_selects_and_undoes_edits() {
+        let mut form = HostForm::new_host();
+        form.path = "work/db1".to_string();
+        form.focus_field(HostField::Host.index());
+        assert!(form.insert("10.0.0.5"));
+        assert_eq!(form.host, "10.0.0.5");
+
+        // Ctrl+A then typing replaces the selection as one undo step.
+        form.select_all();
+        assert_eq!(form.selected_text().as_deref(), Some("10.0.0.5"));
+        assert!(form.insert("db.local"));
+        assert_eq!(form.host, "db.local");
+
+        assert!(form.undo());
+        assert_eq!(form.host, "10.0.0.5");
+        assert!(form.undo());
+        assert_eq!(form.host, "");
+        assert!(!form.undo());
+        assert!(form.redo());
+        assert_eq!(form.host, "10.0.0.5");
+        assert!(form.redo());
+        assert_eq!(form.host, "db.local");
+    }
+
+    #[test]
+    fn host_form_extends_selection_and_deletes_words() {
+        let mut form = HostForm::new_host();
+        form.path = "work/db1".to_string();
+        form.focus_field(HostField::Password.index());
+        form.insert("deploy user");
+
+        // Shift+Home selects the whole value; Backspace removes it, undo restores it.
+        form.home_extend();
+        assert_eq!(form.selected_text().as_deref(), Some("deploy user"));
+        form.backspace();
+        assert_eq!(form.password, "");
+        assert!(form.undo());
+        assert_eq!(form.password, "deploy user");
+
+        // Ctrl+Backspace removes the word before the caret.
+        form.end();
+        form.delete_word(false);
+        assert_eq!(form.password, "deploy ");
+        // Ctrl+Delete removes the next word, then the leftover space.
+        form.home();
+        form.delete_word(true);
+        assert_eq!(form.password, " ");
+        form.delete_word(true);
+        assert_eq!(form.password, "");
     }
 
     #[test]

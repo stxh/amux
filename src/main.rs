@@ -24,6 +24,12 @@ mod terminal_view;
 mod theme;
 mod vault;
 
+// `rustix` is declared only to unify its `std` feature with rustix-openpty on
+// Unix (see Cargo.toml); referencing it keeps Cargo's unused-dependency lint
+// quiet without pulling the crate into the Windows build.
+#[cfg(unix)]
+use rustix as _;
+
 #[cfg(target_os = "windows")]
 pub mod win_util {
     use std::ffi::c_void;
@@ -646,6 +652,36 @@ fn app_logic(data: &mut App) -> impl WidgetView<App> + use<> {
                     state.ssh_form_insert(&text);
                 } else if let Some(pane) = state.active_pane_mut() {
                     let _ = pane.terminal.write_input(text.as_bytes());
+                }
+                true
+            }
+            crate::terminal_keyboard::TerminalAction::Paste(text) => {
+                // Masonry turns Ctrl+V into ClipboardPaste instead of a key
+                // event, so this is the only place a paste can be handled.
+                if state.show_ssh {
+                    match state.ssh_mode {
+                        crate::terminal_render::SshMode::HostForm => {
+                            state.ssh_form_insert(&text);
+                        }
+                        crate::terminal_render::SshMode::Browse
+                        | crate::terminal_render::SshMode::Password
+                        | crate::terminal_render::SshMode::Unlock => {
+                            state.ssh_input_push_text(&text);
+                        }
+                        crate::terminal_render::SshMode::KeyPicker => {}
+                    }
+                } else if state.show_settings
+                    || state.show_command
+                    || state.show_command_help
+                    || state.show_command_version
+                    || state.pending_group_close.is_some()
+                {
+                    // Another modal overlay owns the keyboard: a paste must not
+                    // leak into the shell behind it.
+                } else if let Some(pane) = state.active_pane_mut() {
+                    let _ = pane.terminal.paste_text(&text);
+                    state.status_message = "Pasted text".to_string();
+                    state.redraw_counter += 1;
                 }
                 true
             }

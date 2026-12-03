@@ -949,6 +949,105 @@ impl App {
         self.wake();
     }
 
+    /// Select the whole focused host-form field (Ctrl+A).
+    pub fn ssh_form_select_all(&mut self) {
+        self.ssh_form.select_all();
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Move the caret while extending the selection (Shift+←/→).
+    pub fn ssh_form_cursor_extend(&mut self, delta: i32) {
+        self.ssh_form.move_cursor_extend(delta);
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Move the caret one word while extending the selection (Ctrl+Shift+←/→).
+    pub fn ssh_form_cursor_word_extend(&mut self, delta: i32) {
+        self.ssh_form.move_cursor_word_extend(delta);
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Extend the selection to the field's start (Shift+Home).
+    pub fn ssh_form_home_extend(&mut self) {
+        self.ssh_form.home_extend();
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Extend the selection to the field's end (Shift+End).
+    pub fn ssh_form_end_extend(&mut self) {
+        self.ssh_form.end_extend();
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Delete the word before (Ctrl+Backspace) or after (Ctrl+Delete) the caret.
+    pub fn ssh_form_delete_word(&mut self, forward: bool) {
+        self.ssh_form.delete_word(forward);
+        self.ssh_delete_pending = None;
+        self.ssh_error = None;
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Copy the host form's selection to the clipboard (Ctrl+C).
+    pub fn ssh_form_copy(&mut self) {
+        let Some(text) = self.ssh_form.selected_text() else {
+            self.status_message = "没有选中文本".to_string();
+            return;
+        };
+        if self.clipboard_set(&text) {
+            self.status_message = "已复制".to_string();
+        } else {
+            self.status_message = "复制失败".to_string();
+        }
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Copy the host form's selection and remove it (Ctrl+X).
+    pub fn ssh_form_cut(&mut self) {
+        let Some(text) = self.ssh_form.selected_text() else {
+            self.status_message = "没有选中文本".to_string();
+            return;
+        };
+        self.clipboard_set(&text);
+        self.ssh_form.cut();
+        self.ssh_delete_pending = None;
+        self.ssh_error = None;
+        self.status_message = "已剪切".to_string();
+        self.redraw_counter += 1;
+        self.wake();
+    }
+
+    /// Undo the last host-form edit (Ctrl+Z).
+    pub fn ssh_form_undo(&mut self) {
+        if self.ssh_form.undo() {
+            self.ssh_delete_pending = None;
+            self.ssh_error = None;
+            self.redraw_counter += 1;
+            self.wake();
+        }
+    }
+
+    /// Redo the last undone host-form edit (Ctrl+Y / Ctrl+Shift+Z).
+    pub fn ssh_form_redo(&mut self) {
+        if self.ssh_form.redo() {
+            self.ssh_delete_pending = None;
+            self.ssh_error = None;
+            self.redraw_counter += 1;
+            self.wake();
+        }
+    }
+
     /// Read the system clipboard text.
     ///
     /// `None` when the clipboard is empty or the read failed. The read is
@@ -972,9 +1071,22 @@ impl App {
             .filter(|text| !text.is_empty())
     }
 
+    /// Write text to the system clipboard.
+    ///
+    /// The write is wrapped in `catch_unwind` for the same reason as
+    /// [`Self::clipboard_text`]: a provider that keeps the clipboard open can
+    /// panic inside the platform call.
+    pub fn clipboard_set(&mut self, text: &str) -> bool {
+        let Some(clip) = self.clipboard.as_mut() else {
+            return false;
+        };
+        let text = text.to_string();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| clip.set_contents(text)))
+            .is_ok_and(|result| result.is_ok())
+    }
+
     /// Paste the clipboard into the focused host-form field.
     pub fn ssh_form_paste(&mut self) {
-        __debug_log(&format!("ssh_form_paste: focus={} editing={}", self.ssh_form.focus, self.ssh_form.is_editing()));
         let Some(text) = self.clipboard_text() else {
             self.status_message = "剪贴板为空".to_string();
             return;
@@ -999,8 +1111,12 @@ impl App {
             return;
         };
         __debug_log(&format!("ssh_secret_paste: {:?}", text));
-        // Newlines would submit or split a secret, so they never reach the
-        // field; the 200-char cap of `ssh_input_push` still applies.
+        self.ssh_input_push_text(&text);
+    }
+
+    /// Push pasted text into the SSH tree filter or password input, dropping
+    /// control characters (a newline would submit or split a secret).
+    pub fn ssh_input_push_text(&mut self, text: &str) {
         for ch in text.chars().filter(|ch| !ch.is_control()) {
             self.ssh_input_push(ch);
         }

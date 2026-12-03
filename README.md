@@ -151,6 +151,11 @@ stored in `%APPDATA%/amux/ssh.toml` (`~/.config/amux/ssh.toml` elsewhere).
 | `Ctrl+N` | New host: name, address, port, user and private key in one form |
 | `Ctrl+E` | Edit the selected host's address/port/user/key (the name stays fixed) |
 | `Ctrl+K` | In the host form: pick a private key found in `~/.ssh` |
+| `Ctrl+A` | In the host form: select the whole focused field |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | In the host form: copy, cut or paste the selection (`Shift+Insert` also pastes) |
+| `Ctrl+Z` / `Ctrl+Y` | In the host form: undo / redo edits |
+| `Shift+←` / `Shift+→` | In the host form: extend the selection (with `Ctrl` by word, with `Home`/`End` to the field edges) |
+| `Ctrl+Backspace` / `Ctrl+Delete` | In the host form: delete the word before / after the caret |
 | `Ctrl+P` | Store that host's password or key passphrase (encrypted) |
 | `Ctrl+Shift+P` | Forget that host's stored secret |
 | `Ctrl+D` | Delete the host (press twice to confirm) |

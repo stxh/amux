@@ -89,6 +89,12 @@ pub enum TerminalAction {
     },
     /// IME committed text (e.g., from CJK input method)
     TextCommit(String),
+    /// Clipboard content pasted with Ctrl+V.
+    ///
+    /// Masonry never delivers Ctrl+V as a keyboard event: it turns the
+    /// shortcut into `TextEvent::ClipboardPaste`, so a widget that only looks
+    /// at `TextEvent::Keyboard` never sees the paste.
+    Paste(String),
     /// The pointer interaction was aborted (capture lost, window unfocused, …)
     Cancel,
 }
@@ -321,6 +327,11 @@ impl Widget for TerminalKeyboardWidget {
             TextEvent::Ime(xilem::masonry::core::Ime::Commit(text)) => {
                 if !text.is_empty() {
                     ctx.submit_action::<TerminalAction>(TerminalAction::TextCommit(text.clone()));
+                }
+            }
+            TextEvent::ClipboardPaste(text) => {
+                if !text.is_empty() {
+                    ctx.submit_action::<TerminalAction>(TerminalAction::Paste(text.clone()));
                 }
             }
             TextEvent::Ime(xilem::masonry::core::Ime::Preedit(_, _)) => {

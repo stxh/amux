@@ -3149,7 +3149,7 @@ pub fn render_ssh_overlay(
         SshMode::Browse => {
             "↑↓ 选择 · 回车 连接 · Ctrl+N 新增 · Ctrl+E 编辑 · Ctrl+P 口令 · Ctrl+D 删除 · Ctrl+I 导入 · Esc 关闭"
         }
-        SshMode::HostForm => "Tab/↑↓ 切换字段 · Ctrl+K 选择私钥 · 回车 保存 · Esc 返回",
+        SshMode::HostForm => "Tab/↑↓ 切换字段 · Ctrl+A 全选 · Ctrl+C/X/V 复制剪切粘贴 · Ctrl+Z 撤销 · Ctrl+K 私钥 · 回车 保存 · Esc 返回",
         SshMode::KeyPicker => "↑↓ 选择 · 回车 应用 · Esc 返回",
         SshMode::Password => "回车 保存密码/私钥口令 · Esc 返回",
         SshMode::Unlock => "回车 解锁（首次使用则设置主密码） · Esc 返回",
@@ -3327,6 +3327,47 @@ pub fn render_ssh_overlay(
             // A password is shown as bullets; the key path and empty fields get
             // a two-space pad so the caret never lands under the chip border.
             let is_password = *field == crate::ssh::HostField::Password;
+            if is_focused && editable {
+                if let Some((start, end)) = form.selection() {
+                    // The key field is shortened to 66 chars on screen, so a
+                    // selection past that point has no pixels to cover.
+                    let limit = if *field == crate::ssh::HostField::Key {
+                        value.chars().count().min(66)
+                    } else {
+                        value.chars().count()
+                    };
+                    let start = start.min(limit);
+                    let end = end.min(limit);
+                    if start < end {
+                        let pad_w = measure_text(fcx, lcx, "  ", 12.0, false);
+                        let has_pad = *field == crate::ssh::HostField::Key
+                            || is_password
+                            || value.is_empty();
+                        let prefix = |n: usize| -> String {
+                            let byte = value
+                                .char_indices()
+                                .nth(n)
+                                .map(|(b, _)| b)
+                                .unwrap_or(value.len());
+                            let text = &value[..byte];
+                            if is_password {
+                                masked(text)
+                            } else {
+                                text.to_string()
+                            }
+                        };
+                        let pad = chip.x + 8.0 + if has_pad { pad_w } else { 0.0 };
+                        let x0 = pad + measure_text(fcx, lcx, &prefix(start), 12.0, false);
+                        let x1 = pad + measure_text(fcx, lcx, &prefix(end), 12.0, false);
+                        painter
+                            .fill(
+                                &Rect::new(x0, chip.y + 4.0, x1, chip.y + CHIP_H - 2.0),
+                                ch.selection,
+                            )
+                            .draw();
+                    }
+                }
+            }
             let shown = if value.is_empty() {
                 if is_focused {
                     format!("  {}", field.placeholder())
