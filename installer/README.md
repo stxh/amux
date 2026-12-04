@@ -1,8 +1,12 @@
-# amux Windows 安装包
+# amux 安装包
 
-用 [WiX Toolset v5](https://wixtoolset.org/) 把 release 版的 `amux.exe` 打包成 MSI。
-安装包是**单文件**应用安装：字体、图标和 Ghostty 引擎都已静态链接进 `amux.exe`，
-不需要额外的运行库或 VC++ 运行时。
+Windows 用 [WiX Toolset v5](https://wixtoolset.org/) 把 release 版的 `amux.exe` 打包成 MSI，
+macOS 用 `installer/macos.sh` 打包出 `.app` 和 `.dmg`。两个安装包都是**单文件**应用：
+字体、图标和 Ghostty 引擎都已静态链接进二进制，不需要额外的运行库或 VC++ 运行时。
+
+Windows 打包见下文；macOS 的 `.app` / `.dmg` 打包见文末「macOS（.dmg）」一节。
+
+## Windows
 
 ## 安装内容
 
@@ -35,21 +39,27 @@ call "D:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\v
 cargo build --release
 ```
 
-`cargo build --release` 的产物约 19 MB：静态链接进来的 Ghostty 目标文件带着 DWARF
-调试信息，而 `llvm-strip` / `llvm-objcopy` 对**已链接的 PE** 都是空操作，剥不掉。
-这是 release 产物的正常体积，MSI 的 cab 会把它压到 6 MB 出头，安装后的磁盘占用就是它。
+`cargo build --release` 的产物约 19 MB，**里面没有任何可剥的调试段**（`llvm-objdump -h`
+只有 `.text` 11.5 MB、`.rdata` 6.9 MB、`.pdata`、`.rsrc`、`.reloc`）：体积来自真实代码和内嵌资源的静态链接
+——JetBrains Mono、Nerd Font 符号字体、ghostty 静态库都在 exe 里。
 
-然后打包（工程根目录执行）：
+所以体积靠 UPX 压：`upx -9` 把 19.8 MB 压到约 6.5 MB（55 秒左右），
+`D:\WinTools\DevTools\amux` 里那份常年运行的 exe 就是 UPX 压过的（PE 段名是 `UPX0`/`UPX1`）。
+`package.ps1` 默认做这一步，传 `-SkipUpx` 可以跳过。注意 UPX 壳偶尔会被杀软误报，
+启动时也要多解压一次（十几毫秒）。
+
+手工打包（先把 `target\release\amux.exe` 压好放到 `dist\amux.exe`）：
 
 ```bash
+upx -9 dist/amux.exe
 wix build installer/amux.wxs -arch x64 ^
-    -d SourceExe=target/release/amux.exe ^
+    -d SourceExe=dist/amux.exe ^
     -d SourceIcon=assets/icon.ico ^
     -d Version=0.9.0 ^
     -o dist/amux-0.9.0-win64.msi
 ```
 
-或者直接跑脚本，它会依次完成 release 构建、剥离、MSI 和便携 zip：
+或者直接跑脚本，它会依次完成 release 构建、UPX、MSI 和便携 zip：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File installer\package.ps1
@@ -89,3 +99,40 @@ Start-Process msiexec.exe -ArgumentList '/x','dist\amux-0.9.0-win64.msi','/qn' -
 
 `dist/amux-0.9.0-win64-portable.zip` 只包含 `amux.exe` 和一份说明，解压即用，
 配置仍然写到 `%APPDATA%\amux`。
+
+## macOS（.dmg）
+
+macOS 产物是一个 `.app` 加一个可拖拽安装的 `.dmg`，由 `installer/macos.sh` 生成：
+
+```bash
+bash installer/macos.sh            # 构建 release 并打包
+bash installer/macos.sh --no-build # 复用 target/release/amux，只打包
+```
+
+需要 macOS（脚本用到 `sips` / `iconutil` / `hdiutil`）、Rust、Zig 0.15.2
+（`libghostty-vt-sys` 用它编译 Ghostty 引擎）。
+
+脚本做四件事：把 `assets/icon.png`（1024×1024）经 `sips` + `iconutil` 转成
+`Resources/amux.icns`；按 `Contents/MacOS/amux` + `Info.plist` 组装 `.app`；对 bundle
+做 ad-hoc 签名；把 `.app` 和一个指向 `/Applications` 的软链接放进 staging，用
+`hdiutil -format UDZO` 打成压缩 DMG。
+
+产物：
+
+| 文件 | 说明 |
+|------|------|
+| `dist/amux.app` | 应用包（已签名，可直接双击运行） |
+| `dist/amux-<version>-macos.dmg` | 拖到 `/Applications` 安装的磁盘映像 |
+| `dist/amux-<version>-macos.zip` | `.app` 的 zip（用 `ditto` 保留签名/资源分支） |
+
+默认是 ad-hoc 签名（`codesign -s -`）：本机可以运行，但 Gatekeeper 会提示
+“无法验证开发者”。正式分发时设置 `CODESIGN_IDENTITY="Developer ID Application: …"`，
+签名后自行用 `notarytool` 公证（脚本不含公证步骤）。`BUNDLE_ID` 可覆盖默认的
+`com.stxh.amux`。`LSMinimumSystemVersion` 设为 11.0。
+
+### CI
+
+`.github/workflows/macos-release.yml` 在**任意 tag** 推送时于 `macos-latest` 上构建
+DMG：克隆 pinned 的 Ghostty 源码（`--filter=blob:none`，带缓存）、装 Zig 0.15.2、
+跑 `installer/macos.sh`，上传 artifact 并把 `.dmg` / `.zip` 附加到该 tag 的 GitHub
+Release。`workflow_dispatch` 可手动重跑（只上传 artifact，不建 Release）。
