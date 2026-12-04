@@ -6,7 +6,8 @@
     wix build installer/amux.wxs -arch x64 \
         -d SourceExe=dist/amux.exe -d SourceIcon=assets/icon.ico \
         -d Version=0.9.0 -o dist/amux-0.9.0-win64.msi
-  where dist/amux.exe is the llvm-strip'ed release binary (~6.7 MB instead of 19 MB).
+  where dist/amux.exe is the UPX-compressed release binary (~6.5 MB instead of 19 MB);
+  pass target/release/amux.exe as SourceExe to package the uncompressed one.
 
   The package installs per user (no UAC prompt) into
   %LOCALAPPDATA%\Programs\amux, which matches where amux keeps its state

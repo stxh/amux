@@ -1631,7 +1631,7 @@ impl App {
         for group in &mut self.groups {
             for tab in &mut group.tabs {
                 tab.pane_tree.for_each_mut(&mut |pane, _| {
-                    *pane.terminal.redraw_notifier.lock().unwrap() = Some(proxy.clone());
+                    pane.terminal.set_redraw_notifier(proxy.clone());
                 });
             }
         }
@@ -1722,7 +1722,7 @@ impl App {
         if let Some(proxy) = &self.redraw_proxy {
             for tab in &mut group.tabs {
                 tab.pane_tree.for_each_mut(&mut |pane, _| {
-                    *pane.terminal.redraw_notifier.lock().unwrap() = Some(proxy.clone());
+                    pane.terminal.set_redraw_notifier(proxy.clone());
                 });
             }
         }
@@ -1979,7 +1979,7 @@ impl App {
             if let Some(p) = proxy {
                 if let Some(tab) = group.tabs.last_mut() {
                     tab.pane_tree.for_each_mut(&mut |pane, _| {
-                        *pane.terminal.redraw_notifier.lock().unwrap() = Some(p.clone());
+                        pane.terminal.set_redraw_notifier(p.clone());
                     });
                 }
             }
@@ -2061,7 +2061,7 @@ impl App {
                 if let Some(p) = proxy {
                     if let Some(tab) = group.active_tab_mut() {
                         if let Some((new_pane, _)) = tab.pane_tree.find_mut(id) {
-                            *new_pane.terminal.redraw_notifier.lock().unwrap() = Some(p.clone());
+                            new_pane.terminal.set_redraw_notifier(p.clone());
                         }
                     }
                 }
