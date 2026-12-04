@@ -56,6 +56,27 @@ impl Default for TerminalConfig {
     }
 }
 
+/// Mark the grid dirty and wake the UI at most once per undrained batch.
+///
+/// `needs_redraw` doubles as the coalescing flag: it stays set until
+/// [`Terminal::check_and_clear_redraw`] drains the channel. When no proxy is
+/// installed yet the wake has nowhere to go, so the flag has to be replayed
+/// once one is — see [`Terminal::set_redraw_notifier`].
+fn request_redraw(
+    needs_redraw: &Mutex<bool>,
+    notifier: &Mutex<Option<xilem::core::MessageProxy<()>>>,
+) {
+    let already_pending = {
+        let mut needs = needs_redraw.lock().unwrap();
+        std::mem::replace(&mut *needs, true)
+    };
+    if !already_pending {
+        if let Some(proxy) = &*notifier.lock().unwrap() {
+            let _ = proxy.message(());
+        }
+    }
+}
+
 const MAX_SCROLLBACK: usize = 10000;
 
 /// Hand a colour scheme to the engine, which then is the single source of
@@ -234,6 +255,30 @@ impl Terminal {
         apply_theme(&mut eng.term, theme);
     }
 
+    /// Install the proxy that wakes the UI, replaying a wake that could not be
+    /// delivered earlier.
+    ///
+    /// The first pane spawns its shell in `App::new`, i.e. before the first
+    /// frame builds the task that owns the proxy. A prompt printed in that
+    /// window marks the pane dirty with nobody to tell; without this replay the
+    /// coalescing flag stays set, every later wake is swallowed, and the pane
+    /// sits blank until some unrelated event happens to drain it.
+    pub fn set_redraw_notifier(&self, proxy: xilem::core::MessageProxy<()>) {
+        *self.redraw_notifier.lock().unwrap() = Some(proxy.clone());
+        // Replay anything the UI would act on that happened before the proxy
+        // existed: unread PTY output, or a shell that already exited.
+        let dirty = *self.needs_redraw.lock().unwrap()
+            || self.shell_exited.load(Ordering::Relaxed)
+            || self
+                .shell_aborted
+                .lock()
+                .map(|code| code.is_some())
+                .unwrap_or(false);
+        if dirty {
+            let _ = proxy.message(());
+        }
+    }
+
     /// Start a PTY shell process (e.g., zsh, bash, powershell)
     pub fn spawn_shell(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         let pty_system = portable_pty::native_pty_system();
@@ -335,17 +380,7 @@ impl Terminal {
                         }
 
                         // Coalesce redraw trigger: only send message if none pending
-                        let already_pending = {
-                            let mut needs = needs_redraw.lock().unwrap();
-                            let prev = *needs;
-                            *needs = true;
-                            prev
-                        };
-                        if !already_pending {
-                            if let Some(proxy) = &*redraw_notifier.lock().unwrap() {
-                                let _ = proxy.message(());
-                            }
-                        }
+                        request_redraw(&needs_redraw, &redraw_notifier);
                     }
                 }
             }
@@ -472,7 +507,10 @@ impl Terminal {
         let mut payload = String::from("\r\n");
         payload.push_str(text);
         self.engine.borrow_mut().term.vt_write(payload.as_bytes());
-        *self.needs_redraw.lock().unwrap() = true;
+        // Going through the coalescing path matters: a bare `needs_redraw = true`
+        // here would leave the flag set after the caller's repaint and suppress
+        // the next PTY wake.
+        request_redraw(&self.needs_redraw, &self.redraw_notifier);
     }
 
     /// Get the active terminal shell title
@@ -1394,5 +1432,84 @@ mod tests {
         assert!(term.mode(Mode::BRACKETED_PASTE).unwrap());
         term.vt_write(b"\x1b[?2004l");
         assert!(!term.mode(Mode::BRACKETED_PASTE).unwrap());
+    }
+}
+
+/// The PTY wake-up path.
+///
+/// A stand-in [`RawProxy`] counts the wakes a real one would have delivered, so
+/// the "who wakes whom" bookkeeping is testable without an event loop or a
+/// window.
+#[cfg(test)]
+mod redraw_wake_tests {
+    use super::{request_redraw, Terminal, TerminalConfig};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use xilem::core::{MessageProxy, ProxyError, RawProxy, SendMessage, ViewId};
+
+    #[derive(Debug)]
+    struct CountingProxy(Arc<AtomicUsize>);
+
+    impl RawProxy for CountingProxy {
+        fn send_message(
+            &self,
+            _path: Arc<[ViewId]>,
+            _message: SendMessage,
+        ) -> Result<(), ProxyError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn dyn_debug(&self) -> &dyn std::fmt::Debug {
+            self
+        }
+    }
+
+    fn proxy(wakes: &Arc<AtomicUsize>) -> MessageProxy<()> {
+        let path: Arc<[ViewId]> = Arc::new([]);
+        MessageProxy::new(Arc::new(CountingProxy(wakes.clone())), path)
+    }
+
+    /// The first pane prints its prompt in `App::new`, before the first frame
+    /// builds the task that owns the proxy. That wake has nobody to tell, and
+    /// the dirty flag it raises also suppresses every later wake, so it has to
+    /// be replayed when the proxy arrives — otherwise the pane sits blank until
+    /// some unrelated event happens to drain it.
+    #[test]
+    fn a_wake_raised_before_the_proxy_is_replayed() {
+        let terminal = Terminal::new(&TerminalConfig::default());
+        request_redraw(&terminal.needs_redraw, &terminal.redraw_notifier);
+        assert!(*terminal.needs_redraw.lock().unwrap());
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        terminal.set_redraw_notifier(proxy(&wakes));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_clean_pane_does_not_wake_on_registration() {
+        let terminal = Terminal::new(&TerminalConfig::default());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        terminal.set_redraw_notifier(proxy(&wakes));
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+    }
+
+    /// Output arriving in bursts is coalesced into one wake per undrained
+    /// batch, and the next chunk wakes again once the batch has been drained.
+    #[test]
+    fn wakes_coalesce_until_the_batch_is_drained() {
+        let terminal = Terminal::new(&TerminalConfig::default());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        terminal.set_redraw_notifier(proxy(&wakes));
+
+        request_redraw(&terminal.needs_redraw, &terminal.redraw_notifier);
+        request_redraw(&terminal.needs_redraw, &terminal.redraw_notifier);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+
+        assert!(terminal.check_and_clear_redraw());
+        assert!(!terminal.check_and_clear_redraw());
+
+        request_redraw(&terminal.needs_redraw, &terminal.redraw_notifier);
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
     }
 }

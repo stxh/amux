@@ -640,6 +640,11 @@ fn app_logic(data: &mut App) -> impl WidgetView<App> + use<> {
                 state.cancel_drag();
                 true
             }
+            crate::terminal_keyboard::TerminalAction::RequestFocus => {
+                // Handled by the terminal's parent widget; if it ever reaches
+                // the app there is nothing to do.
+                false
+            }
             crate::terminal_keyboard::TerminalAction::TextCommit(text) => {
                 // While the SSH host form is modal, a Chinese (or otherwise
                 // composed) IME commit edits the focused field instead of the

@@ -11,7 +11,7 @@ use xilem::masonry::core::{
     Widget, EventCtx, PropertiesMut, PropertiesRef, TextEvent, PointerEvent,
     RegisterCtx, LayoutCtx, MeasureCtx, PaintCtx, AccessCtx, ChildrenIds,
     WidgetPod, NewWidget, WidgetMut, AccessEvent, PointerScrollEvent, WidgetId, Modifiers,
-    CursorIcon, QueryCtx,
+    CursorIcon, QueryCtx, ActionCtx, UpdateCtx, Update, ErasedAction, NoAction,
 };
 use xilem::masonry::kurbo::{Size, Axis, Point};
 use xilem::masonry::imaging::Painter;
@@ -97,6 +97,15 @@ pub enum TerminalAction {
     Paste(String),
     /// The pointer interaction was aborted (capture lost, window unfocused, …)
     Cancel,
+    /// Asks the terminal's parent widget to give it text focus.
+    ///
+    /// Masonry only lets a widget request focus from an event or action
+    /// context, so a freshly built window has no focused widget: keystrokes go
+    /// to the root and are dropped until the pointer happens to move over the
+    /// pane. The keyboard widget submits this from `update(WidgetAdded)` and
+    /// [`TerminalFocusHost`] turns it into `set_focus`; it never reaches the
+    /// app.
+    RequestFocus,
 }
 
 /// Extract shift/alt/ctrl booleans from a masonry Modifiers bitset.
@@ -131,6 +140,22 @@ impl Widget for TerminalKeyboardWidget {
     /// Allow this widget to receive keyboard events
     fn accepts_text_input(&self) -> bool {
         true
+    }
+
+    /// Ask the parent to hand over text focus as soon as the widget exists.
+    ///
+    /// `update` is the only hook that runs while the tree is being built, and
+    /// its `UpdateCtx` can submit an action even though it cannot request focus
+    /// itself.
+    fn update(
+        &mut self,
+        ctx: &mut UpdateCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &Update,
+    ) {
+        if matches!(event, Update::WidgetAdded) {
+            ctx.submit_action::<TerminalAction>(TerminalAction::RequestFocus);
+        }
     }
 
     /// Handle pointer events including click-to-focus and mouse wheel scroll
@@ -404,6 +429,106 @@ impl Widget for TerminalKeyboardWidget {
     }
 }
 
+/// Gives the terminal keyboard widget text focus when it is first added.
+///
+/// Masonry has no "focus on build" API — `request_focus` only exists on event
+/// and action contexts — so a window built while nothing was focused delivered
+/// keystrokes to the root widget and dropped them. Typing only worked after the
+/// pointer moved over the pane, because `TerminalKeyboardWidget` requests focus
+/// on `PointerEvent::Move`.
+///
+/// The keyboard widget submits [`TerminalAction::RequestFocus`] from
+/// `update(WidgetAdded)`; that action bubbles to this parent, which is the
+/// first widget that can turn it into a real focus change.
+pub struct TerminalFocusHost {
+    child: WidgetPod<TerminalKeyboardWidget>,
+}
+
+impl TerminalFocusHost {
+    pub fn new(child: NewWidget<TerminalKeyboardWidget>) -> Self {
+        Self {
+            child: child.to_pod(),
+        }
+    }
+
+    pub fn child_mut<'t>(
+        this: &'t mut WidgetMut<'_, Self>,
+    ) -> WidgetMut<'t, TerminalKeyboardWidget> {
+        this.ctx.get_mut(&mut this.widget.child)
+    }
+}
+
+impl Widget for TerminalFocusHost {
+    type Action = NoAction;
+
+    fn accepts_pointer_interaction(&self) -> bool {
+        // Transparent for the pointer: the keyboard widget below stays the
+        // hover/click target it was before the wrapper existed.
+        false
+    }
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        ctx.register_child(&mut self.child);
+    }
+
+    fn on_action(
+        &mut self,
+        ctx: &mut ActionCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        action: &ErasedAction,
+        _source: WidgetId,
+    ) {
+        if matches!(
+            action.downcast_ref::<TerminalAction>(),
+            Some(TerminalAction::RequestFocus)
+        ) {
+            ctx.set_focus(self.child.id());
+            ctx.set_handled();
+        }
+    }
+
+    fn measure(
+        &mut self,
+        ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        axis: Axis,
+        _len_req: LenReq,
+        cross_length: Option<f64>,
+    ) -> f64 {
+        ctx.redirect_measurement(&mut self.child, axis, cross_length)
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        ctx.run_layout(&mut self.child, size);
+        ctx.place_child(&mut self.child, Point::ORIGIN);
+        ctx.derive_baselines(&self.child);
+    }
+
+    fn paint(
+        &mut self,
+        _ctx: &mut PaintCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        _painter: &mut Painter<'_>,
+    ) {
+    }
+
+    fn accessibility_role(&self) -> Role {
+        Role::GenericContainer
+    }
+
+    fn accessibility(
+        &mut self,
+        _ctx: &mut AccessCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        _node: &mut Node,
+    ) {
+    }
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::from_slice(&[self.child.id()])
+    }
+}
+
 pub struct TerminalKeyboardView<F> {
     on_key: F,
 }
@@ -421,18 +546,20 @@ impl<F> xilem::core::View<App, (), xilem::ViewCtx> for TerminalKeyboardView<F>
 where
     F: Fn(&mut App, TerminalAction) -> bool + Send + Sync + 'static,
 {
-    type Element = xilem::Pod<TerminalKeyboardWidget>;
+    type Element = xilem::Pod<TerminalFocusHost>;
     type ViewState = ();
 
     fn build(&self, ctx: &mut xilem::ViewCtx, _state: &mut App) -> (Self::Element, Self::ViewState) {
         let widget = TerminalKeyboardWidget::new();
-        let pod = ctx.with_action_widget(|ctx| {
-            ctx.create_pod(widget)
-        });
+        let child = ctx.create_pod(widget);
+        let child_id = child.new_widget.id();
+        // Keystrokes, pastes and pointer actions come from the keyboard widget,
+        // so that is the id whose actions must route back to this view.
+        ctx.record_action_source(child_id);
         if let Ok(mut lock) = TERMINAL_WIDGET_ID.lock() {
-            *lock = Some(pod.new_widget.id());
+            *lock = Some(child_id);
         }
-        (pod, ())
+        (ctx.create_pod(TerminalFocusHost::new(child.new_widget)), ())
     }
 
     fn rebuild(
@@ -453,7 +580,8 @@ where
         // every PTY wake-up), and the root rebuild is followed by the rewrite
         // passes that push a changed IME area to the window.
         if let Some(caret) = app_state.ime_caret_rect() {
-            element.ctx.set_ime_area(caret);
+            let mut child = TerminalFocusHost::child_mut(&mut element);
+            child.ctx.set_ime_area(caret);
         }
     }
 
@@ -461,9 +589,10 @@ where
         &self,
         _view_state: &mut Self::ViewState,
         ctx: &mut xilem::ViewCtx,
-        element: xilem::core::Mut<'_, Self::Element>,
+        mut element: xilem::core::Mut<'_, Self::Element>,
     ) {
-        ctx.teardown_action_source(element);
+        let child = TerminalFocusHost::child_mut(&mut element);
+        ctx.teardown_action_source(child);
     }
 
     fn message(
