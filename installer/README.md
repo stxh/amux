@@ -16,7 +16,7 @@ Windows 打包见下文；macOS 的 `.app` / `.dmg` 打包见文末「macOS（.d
 | 开始菜单 | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\amux\amux.lnk` |
 | 桌面快捷方式 | `%USERPROFILE%\Desktop\amux.lnk` |
 | 用户 PATH | 追加 `%LOCALAPPDATA%\Programs\amux`（卸载时移除） |
-| 控制面板卸载项 | `amux` 0.9.0 |
+| 控制面板卸载项 | `amux` 0.10.0 |
 
 安装是**按用户**的（`Scope="perUser"`），不需要管理员权限，也不弹 UAC。
 amux 自己的配置本来就在 `%APPDATA%\amux`，安装/卸载都不会删除它。
@@ -55,8 +55,8 @@ upx -9 dist/amux.exe
 wix build installer/amux.wxs -arch x64 ^
     -d SourceExe=dist/amux.exe ^
     -d SourceIcon=assets/icon.ico ^
-    -d Version=0.9.0 ^
-    -o dist/amux-0.9.0-win64.msi
+    -d Version=0.10.0 ^
+    -o dist/amux-0.10.0-win64.msi
 ```
 
 或者直接跑脚本，它会依次完成 release 构建、UPX、MSI 和便携 zip：
@@ -85,10 +85,10 @@ powershell -ExecutionPolicy Bypass -File installer\package.ps1
 
 ```powershell
 # 静默安装（不需要管理员）
-Start-Process msiexec.exe -ArgumentList '/i','dist\amux-0.9.0-win64.msi','/qn','/l*v','dist\install.log' -Wait
+Start-Process msiexec.exe -ArgumentList '/i','dist\amux-0.10.0-win64.msi','/qn','/l*v','dist\install.log' -Wait
 # 验证：%LOCALAPPDATA%\Programs\amux\amux.exe、开始菜单与桌面快捷方式、
 #       HKCU PATH 末尾出现安装目录、（可选）在"应用和功能"里看到 amux
-Start-Process msiexec.exe -ArgumentList '/x','dist\amux-0.9.0-win64.msi','/qn' -Wait
+Start-Process msiexec.exe -ArgumentList '/x','dist\amux-0.10.0-win64.msi','/qn' -Wait
 # 验证：以上内容全部清理，只剩 %APPDATA%\amux（用户配置，故意保留）
 ```
 
@@ -97,7 +97,7 @@ Start-Process msiexec.exe -ArgumentList '/x','dist\amux-0.9.0-win64.msi','/qn' -
 
 ## 便携版
 
-`dist/amux-0.9.0-win64-portable.zip` 只包含 `amux.exe` 和一份说明，解压即用，
+`dist/amux-0.10.0-win64-portable.zip` 只包含 `amux.exe` 和一份说明，解压即用，
 配置仍然写到 `%APPDATA%\amux`。
 
 ## macOS（.dmg）

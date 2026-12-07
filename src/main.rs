@@ -721,6 +721,11 @@ fn main() {
         )
         .try_init();
 
+    if app::__debug_enabled() {
+        log::info!("AMUX_DEBUG_LOG: appending to {:?}", app::__debug_log_path());
+        let _ = std::fs::remove_file(app::__debug_log_path());
+    }
+
     let cfg = config::Config::load();
     log::info!("Loaded config from {:?}", config::Config::path());
     log::info!("  font_size: {}, window: {}x{}", cfg.font_size, cfg.window.width, cfg.window.height);

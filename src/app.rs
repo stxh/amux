@@ -271,21 +271,39 @@ impl AppState for App {
     }
 }
 
-/// TEMPORARY: append a line to `G:\temp\amux_debug.txt` so paste paths can be
-/// observed while the app is running (stdout is hidden behind
-/// `windows_subsystem = "windows"`).
+/// Where `AMUX_DEBUG_LOG` output goes. Windows release builds run without a
+/// console, so both platforms append to a file instead of stdout.
+pub(crate) fn __debug_log_path() -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        // G:\temp is the cargo target sibling of the project on the build
+        // machine and may not exist yet; the write is not fatal either way.
+        std::path::PathBuf::from("G:\\temp\\amux_debug.txt")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::temp_dir().join("amux_debug.txt")
+    }
+}
+
+/// Whether `AMUX_DEBUG_LOG` was set at startup.
+pub(crate) fn __debug_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("AMUX_DEBUG_LOG").is_some())
+}
+
+/// Append a line to the debug log. Off unless `AMUX_DEBUG_LOG` is set.
 pub(crate) fn __debug_log(msg: &str) {
-    if std::env::var("AMUX_DEBUG_LOG").is_ok() {
-        // G:\temp may not exist yet (it is the cargo target sibling of the
-        // project); the log is not fatal if the write fails.
-        if std::fs::create_dir_all("G:\\temp").is_ok() {
-            if let Ok(mut f) =
-                std::fs::OpenOptions::new().create(true).append(true).open("G:\\temp\\amux_debug.txt")
-            {
-                use std::io::Write;
-                let _ = writeln!(f, "{}", msg);
-            }
-        }
+    if !__debug_enabled() {
+        return;
+    }
+    let path = __debug_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        use std::io::Write;
+        let _ = writeln!(f, "{}", msg);
     }
 }
 

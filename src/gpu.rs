@@ -85,9 +85,14 @@ pub fn label(id: &str) -> &'static str {
 /// Choose the wgpu backend before Xilem builds its renderer.
 ///
 /// An explicit `WGPU_BACKEND` always wins, so any backend can still be forced
-/// from the shell. Otherwise an explicit `wgpu_backend` is passed through
+/// from the shell. On Windows an explicit `wgpu_backend` is passed through
 /// verbatim (it takes effect on this launch), and `auto` probes the driver.
 /// Probing only exists on Windows: other platforms keep wgpu's defaults.
+///
+/// The pinned choices are remedies for Windows display drivers (D3D12 vs. an
+/// old Intel OpenGL driver). On macOS and Linux they are ignored: macOS only
+/// has Metal, and forcing `gl` there makes wgpu fail to create a surface inside
+/// the AppKit callback, which aborts the process before the first frame.
 pub fn select_backend(configured: &str) {
     if std::env::var_os(BACKEND_ENV).is_some() {
         log::info!("Using wgpu backend from {BACKEND_ENV}");
@@ -98,15 +103,27 @@ pub fn select_backend(configured: &str) {
         log::warn!("Unknown wgpu_backend {configured:?} in config.toml; using auto");
     }
 
-    let requested = normalized(configured);
-    if requested != "auto" {
-        std::env::set_var(BACKEND_ENV, requested);
-        log::info!("Using the wgpu backend {requested:?} from config.toml");
-        return;
+    #[cfg(not(target_os = "windows"))]
+    {
+        let requested = normalized(configured);
+        if requested != "auto" {
+            log::warn!(
+                "Ignoring wgpu_backend {requested:?} from config.toml on this platform; \
+                 the pinned backends only apply to Windows display drivers"
+            );
+        }
     }
 
     #[cfg(target_os = "windows")]
-    probe_and_choose();
+    {
+        let requested = normalized(configured);
+        if requested != "auto" {
+            std::env::set_var(BACKEND_ENV, requested);
+            log::info!("Using the wgpu backend {requested:?} from config.toml");
+            return;
+        }
+        probe_and_choose();
+    }
 }
 
 /// Probe D3D12 and fall back to OpenGL when the driver cannot create a device.

@@ -5,7 +5,7 @@
   Build (see installer/README.md, or just run installer/package.ps1):
     wix build installer/amux.wxs -arch x64 \
         -d SourceExe=dist/amux.exe -d SourceIcon=assets/icon.ico \
-        -d Version=0.9.0 -o dist/amux-0.9.0-win64.msi
+        -d Version=0.10.0 -o dist/amux-0.10.0-win64.msi
   where dist/amux.exe is the UPX-compressed release binary (~6.5 MB instead of 19 MB);
   pass target/release/amux.exe as SourceExe to package the uncompressed one.
 

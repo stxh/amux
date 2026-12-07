@@ -155,9 +155,10 @@ mod tests {
 
     #[test]
     fn normalized_accepts_known_ids_case_insensitively() {
-        assert_eq!(Shell::normalized("cmd"), Shell::Cmd);
-        assert_eq!(Shell::normalized("Pwsh"), Shell::PowerShellCore);
-        assert_eq!(Shell::normalized("  git-bash "), Shell::GitBash);
+        // Only the ids this platform's picker offers are resolvable.
+        for shell in Shell::choices() {
+            assert_eq!(Shell::normalized(&shell.id().to_uppercase()), *shell);
+        }
     }
 
     #[test]

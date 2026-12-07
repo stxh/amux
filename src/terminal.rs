@@ -306,6 +306,21 @@ impl Terminal {
         if let Some(dir) = &self.config.working_dir {
             cmd.cwd(dir);
         }
+        // A terminal emulator owns the environment of the programs it runs.
+        // A GUI `.app` bundle is launched with no `TERM` at all (only a launch
+        // from a terminal inherits one), and a shell without terminfo falls
+        // back to a dumb line editor that echoes every keystroke twice — zsh
+        // shows `aa` for one `a`. The locale matters for the same reason:
+        // without a UTF-8 one, zsh measures the emoji in a starship prompt in
+        // bytes and redraws at the wrong columns.
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        let no_locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+            .iter()
+            .all(|key| std::env::var_os(key).map_or(true, |value| value.is_empty()));
+        if no_locale {
+            cmd.env("LANG", "en_US.UTF-8");
+        }
         let child = pair.slave.spawn_command(cmd)?;
         // `cd` moves the shell process' own directory, so remember its pid to
         // read the live path back for the activity-bar tooltip.
@@ -1432,6 +1447,39 @@ mod tests {
         assert!(term.mode(Mode::BRACKETED_PASTE).unwrap());
         term.vt_write(b"\x1b[?2004l");
         assert!(!term.mode(Mode::BRACKETED_PASTE).unwrap());
+    }
+
+    /// A `.app` bundle starts with no `TERM`, and zsh with no terminfo falls
+    /// back to a dumb line editor that echoes each keystroke twice. The pane
+    /// has to provide the environment it is the terminal for.
+    #[cfg(unix)]
+    #[test]
+    fn a_spawned_child_gets_the_terminal_environment() {
+        let mut config = TerminalConfig::default();
+        config.rows = 8;
+        config.cols = 80;
+        config.command = Some(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "printf 'term=%s colorterm=%s' \"$TERM\" \"$COLORTERM\"".to_string(),
+        ]);
+        let mut term = Terminal::new(&config);
+        term.spawn_shell().unwrap();
+
+        let mut out = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Ok(data) = term.pty_rx.lock().unwrap().try_recv() {
+                out.extend_from_slice(&data);
+                if out.windows(b"colorterm=".len()).any(|w| w == b"colorterm=") {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("term=xterm-256color"), "child env: {text:?}");
+        assert!(text.contains("colorterm=truecolor"), "child env: {text:?}");
     }
 }
 
