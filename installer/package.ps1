@@ -1,4 +1,4 @@
-# Builds the Windows release artifacts:
+﻿# Builds the Windows release artifacts:
 #   dist\amux-<version>-<slug>.msi            安装包（按用户安装，无 UAC）
 #   dist\amux-<version>-<slug>-portable.zip   便携版
 #   slug = win64 (x64) 或 win-arm64 (arm64)

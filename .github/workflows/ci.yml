@@ -37,7 +37,7 @@ jobs:
       # GITHUB_ENV so the later steps inherit them.
       - name: Set up MSVC environment
         if: runner.os == 'Windows'
-        shell: powershell
+        shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath

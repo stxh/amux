@@ -75,9 +75,12 @@ jobs:
 
       # package.ps1 enters the VS dev shell itself (vcvars -arch=<target>), so
       # the ARM64 cross toolchain is found even though the runner is x64.
+      # pwsh (PowerShell 7) is used on purpose: Windows PowerShell 5.1 decodes
+      # a BOM-less UTF-8 script with the ANSI code page, which turns bytes in
+      # the Chinese comments into smart quotes and breaks parsing.
       - name: Build and package
-        shell: powershell
-        run: powershell -ExecutionPolicy Bypass -File installer\package.ps1 -Arch ${{ matrix.arch }}
+        shell: pwsh
+        run: ./installer/package.ps1 -Arch ${{ matrix.arch }}
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
