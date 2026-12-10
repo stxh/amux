@@ -42,10 +42,20 @@ level, so it does not accept `~/.cache/zig` as-is.
 
 Building `libghostty-vt-sys` needs the MSVC environment: run cargo from a Developer Command Prompt (`call vcvars64.bat`), otherwise `cc-rs` fails with "cannot open windows.h".
 
-Windows installer: `installer/amux.wxs` is a WiX v5 MSI (per-user, installs to
-`%LOCALAPPDATA%\Programs\amux`, no UAC). `installer/package.ps1` builds the
-release exe, the MSI and a portable zip into `dist/` (gitignored). Details and
-the WiX quirks worth knowing are in `installer/README.md`.
+Installers: `installer/package.ps1 -Arch x64|arm64` builds the Windows exe, a
+WiX v5 MSI (per-user, `%LOCALAPPDATA%\Programs\amux`, no UAC) and a portable zip;
+`installer/macos.sh --target aarch64-apple-darwin|x86_64-apple-darwin` builds the
+macOS `.app`/`.dmg`/`.zip` (Intel builds cross-compile on Apple Silicon);
+`installer/linux.sh --target …` builds a `.tar.gz` with the binary, a `.desktop`
+entry, the icon and an `install.sh` that installs under `~/.local`. All output
+lands in `dist/` (gitignored). Details and the WiX quirks are in
+`installer/README.md`.
+
+CI: `.github/workflows/release.yml` builds all six targets on tag push (or
+`workflow_dispatch`) and attaches the artifacts plus `SHA256SUMS.txt` to the
+release; `.github/workflows/ci.yml` runs `cargo test --release` on Ubuntu,
+Windows and macOS for pushes to `main` and PRs. Every job caches the pinned
+Ghostty checkout, Zig's package cache and the Rust build directory.
 
 ## GPU backend selection (Windows)
 

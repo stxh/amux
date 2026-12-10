@@ -1,0 +1,205 @@
+name: Release
+
+# Builds the release artifacts for every supported platform and attaches them
+# to the GitHub Release of the pushed tag:
+#
+#   windows x64      amux-<ver>-win64.msi / -win64-portable.zip
+#   windows arm64    amux-<ver>-win-arm64.msi / -win-arm64-portable.zip
+#   macOS arm64      amux-<ver>-macos-arm64.dmg / -macos-arm64.zip
+#   macOS intel      amux-<ver>-macos-x64.dmg / -macos-x64.zip
+#   linux x64        amux-<ver>-linux-x64.tar.gz
+#   linux arm64      amux-<ver>-linux-arm64.tar.gz
+#
+# `workflow_dispatch` runs the whole build without a tag (artifacts only, no
+# release), which is how you smoke-test packaging changes.
+
+on:
+  push:
+    tags:
+      - '*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ---------------------------------------------------------------- Windows --
+  windows:
+    name: windows-${{ matrix.arch }}
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      # aarch64-pc-windows-msvc ships as a rustup target, so the same stable
+      # toolchain builds both columns (the arm64 leg cross-compiles on x64).
+      - name: Install Rust (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: ./.github/actions/setup-build
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-${{ matrix.arch }}
+
+      # WixToolset ships on nuget as a dotnet tool; the runner has dotnet.
+      - name: Install WiX 5.0.2
+        shell: powershell
+        run: |
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version 5.0.2
+          }
+          "$env:USERPROFILE\.dotnet\tools" | Add-Content -Path $env:GITHUB_PATH
+
+      # UPX shrinks the ~19 MB exe to ~6.5 MB. Skipped for arm64 by the
+      # packaging script (UPX cannot compress ARM64 PE files).
+      - name: Install UPX
+        if: matrix.arch == 'x64'
+        shell: powershell
+        run: choco install upx -y --no-progress
+
+      # package.ps1 enters the VS dev shell itself (vcvars -arch=<target>), so
+      # the ARM64 cross toolchain is found even though the runner is x64.
+      - name: Build and package
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File installer\package.ps1 -Arch ${{ matrix.arch }}
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}
+          path: |
+            dist/*.msi
+            dist/*.zip
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ macOS --
+  macos:
+    name: ${{ matrix.slug }}
+    # One Apple Silicon fleet builds both columns: Xcode cross-compiles x86_64
+    # and the zig build cross-compiles the Ghostty engine accordingly.
+    runs-on: macos-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: macos-arm64
+            target: aarch64-apple-darwin
+          - slug: macos-x64
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: ./.github/actions/setup-build
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.slug }}
+
+      # Ad-hoc signing unless CODESIGN_IDENTITY is configured (see the script).
+      - name: Build and package DMG
+        run: bash installer/macos.sh --target ${{ matrix.target }}
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.slug }}
+          path: |
+            dist/*.dmg
+            dist/*.zip
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ Linux --
+  linux:
+    name: ${{ matrix.slug }}
+    # Native runners rather than a cross build: wayland / xkbcommon / fontconfig
+    # go through pkg-config, which does not survive a cross sysroot.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: linux-x64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - slug: linux-arm64
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: ./.github/actions/setup-build
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.slug }}
+
+      - name: Build and package tarball
+        run: bash installer/linux.sh --target ${{ matrix.target }}
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.slug }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- Release --
+  release:
+    needs: [windows, macos, linux]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          ls -lh
+          sha256sum * > SHA256SUMS.txt
+
+      - name: Attach to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/*.msi
+            dist/*.zip
+            dist/*.dmg
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt

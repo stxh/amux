@@ -62,8 +62,15 @@ wix build installer/amux.wxs -arch x64 ^
 或者直接跑脚本，它会依次完成 release 构建、UPX、MSI 和便携 zip：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File installer\package.ps1
+powershell -ExecutionPolicy Bypass -File installer\package.ps1              # x64
+powershell -ExecutionPolicy Bypass -File installer\package.ps1 -Arch arm64  # ARM64（x64 机器上交叉编）
 ```
+
+`-Arch` 决定 Rust target（`aarch64-pc-windows-msvc`）、WiX 的 `-arch` 和产物名
+（`win-arm64`）。ARM64 版在 x64 机器上构建时，需要 VS 安装器里勾上 ARM64 的 MSVC
+工具链组件（`MSVC v143 - VS 2022 C++ ARM64/ARM64EC build tools`）并
+`rustup target add aarch64-pc-windows-msvc`；`libghostty-vt-sys` 那边由 zig 交叉编译，
+不需要额外处理。UPX 不支持 ARM64 PE，那一版永远按未压缩的 exe 打包。
 
 ## 安装包设计要点
 
@@ -117,22 +124,79 @@ bash installer/macos.sh --no-build # 复用 target/release/amux，只打包
 做 ad-hoc 签名；把 `.app` 和一个指向 `/Applications` 的软链接放进 staging，用
 `hdiutil -format UDZO` 打成压缩 DMG。
 
-产物：
+产物（`<arch>` 为 `arm64` 或 `x64`，由 `--target` 决定，默认本机架构）：
 
 | 文件 | 说明 |
 |------|------|
 | `dist/amux.app` | 应用包（已签名，可直接双击运行） |
-| `dist/amux-<version>-macos.dmg` | 拖到 `/Applications` 安装的磁盘映像 |
-| `dist/amux-<version>-macos.zip` | `.app` 的 zip（用 `ditto` 保留签名/资源分支） |
+| `dist/amux-<version>-macos-<arch>.dmg` | 拖到 `/Applications` 安装的磁盘映像 |
+| `dist/amux-<version>-macos-<arch>.zip` | `.app` 的 zip（用 `ditto` 保留签名/资源分支） |
 
 默认是 ad-hoc 签名（`codesign -s -`）：本机可以运行，但 Gatekeeper 会提示
 “无法验证开发者”。正式分发时设置 `CODESIGN_IDENTITY="Developer ID Application: …"`，
 签名后自行用 `notarytool` 公证（脚本不含公证步骤）。`BUNDLE_ID` 可覆盖默认的
 `com.stxh.amux`。`LSMinimumSystemVersion` 设为 11.0。
 
+Intel 版可以在 Apple Silicon 机器上交叉构建：
+
+```bash
+rustup target add x86_64-apple-darwin
+bash installer/macos.sh --target x86_64-apple-darwin
+```
+
+## Linux（.tar.gz）
+
+`installer/linux.sh` 打出一个 tarball：`amux` 二进制、`amux.desktop`、图标和一个
+`install.sh`（默认装到 `~/.local`，可用 `PREFIX` 覆盖）。二进制和 Windows/macOS
+一样是单文件，Ghostty 引擎、字体和图标都静态链进去了；运行期只依赖 glibc 和 GPU 驱动。
+
+构建机需要 wayland / xkbcommon / fontconfig 的开发头文件（pkg-config 要用）：
+
+```bash
+sudo apt-get install -y libwayland-dev libxkbcommon-dev libfontconfig1-dev libegl-dev libgl-dev
+rustup target add aarch64-unknown-linux-gnu   # 仅在交叉构建时需要
+bash installer/linux.sh --target aarch64-unknown-linux-gnu
+```
+
+产物是 `dist/amux-<version>-linux-<arch>.tar.gz`。二进制链接的是构建机的 glibc，
+在 Ubuntu 24.04 上构建就需要目标机 glibc ≥ 2.39；要支持更老的发行版，就在更老的
+发行版上构建。
+
 ### CI
 
-`.github/workflows/macos-release.yml` 在**任意 tag** 推送时于 `macos-latest` 上构建
-DMG：克隆 pinned 的 Ghostty 源码（`--filter=blob:none`，带缓存）、装 Zig 0.15.2、
-跑 `installer/macos.sh`，上传 artifact 并把 `.dmg` / `.zip` 附加到该 tag 的 GitHub
-Release。`workflow_dispatch` 可手动重跑（只上传 artifact，不建 Release）。
+两个 workflow：
+
+| 文件 | 触发 | 内容 |
+|------|------|------|
+| `.github/workflows/release.yml` | 任意 tag 推送 / 手动 | 六个平台的 release 包，附加到该 tag 的 GitHub Release |
+| `.github/workflows/ci.yml` | push 到 `main` / PR / 手动 | 三个 OS 上 `cargo test --release`，不做打包 |
+
+`release.yml` 的矩阵：
+
+| job | runner | 产物 |
+|-----|--------|------|
+| `windows-x64` | `windows-latest` | `amux-<ver>-win64.msi`、`-win64-portable.zip`（UPX 压缩） |
+| `windows-arm64` | `windows-latest` | `amux-<ver>-win-arm64.msi`、`-win-arm64-portable.zip`（ARM64 不支持 UPX） |
+| `macos-arm64` | `macos-latest` | `amux-<ver>-macos-arm64.dmg` / `.zip` |
+| `macos-x64` | `macos-latest` | `amux-<ver>-macos-x64.dmg` / `.zip`（交叉编译） |
+| `linux-x64` | `ubuntu-latest` | `amux-<ver>-linux-x64.tar.gz` |
+| `linux-arm64` | `ubuntu-24.04-arm` | `amux-<ver>-linux-arm64.tar.gz` |
+
+每个 job 都会克隆 pinned 的 Ghostty 源码（`--filter=blob:none`，按 OS + commit 缓存）、
+装 Zig 0.15.2 并缓存 Zig 的全局 package cache、缓存 Rust 构建目录，然后调用对应的
+installer 脚本。`release` job 汇总所有 artifact、生成 `SHA256SUMS.txt` 再创建 Release。
+`workflow_dispatch` 只上传 artifact、不建 Release，适合验证打包改动。
+
+几个注意点：
+
+- `windows-arm64` 是 x64 runner 上交叉编译：`package.ps1` 用 `vcvars -arch=arm64`
+  切到 ARM64 交叉工具链，runner 自带（`aarch64-pc-windows-msvc` 由 rustup 装）。
+  zig 交叉编 Ghostty 到 `aarch64-windows-msvc` 需要完整的 ARM64 CRT（`VC.Tools.ARM64`
+  组件）；本地机器上只装了部分 ARM64 文件时，`zig cc -target aarch64-windows-msvc`
+  会报 `failed to find libc installation`，装齐该组件即可。
+- `macos-x64` 用同一个 Apple Silicon runner 交叉编译；Xcode 和 zig 都能直接出 Intel 产物。
+- `linux-arm64` 用 GitHub 的 ARM runner 原生构建，而不是在 x64 上交叉：wayland /
+  xkbcommon / fontconfig 走 pkg-config，交叉 sysroot 很难配平。私有仓库取消该 runner
+  的话，去掉矩阵里这一项，或换成 `runs-on: ubuntu-latest` 再自行搭 aarch64 sysroot。
+- Ghostty 源码克隆和 Zig package cache 都是纯缓存：第一次运行要下载 Ghostty 和 Zig 的
+  依赖，之后命中缓存后构建基本不依赖网络。

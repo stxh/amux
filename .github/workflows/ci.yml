@@ -1,0 +1,61 @@
+name: CI
+
+# Compiles and runs the test suite on the three desktop platforms. This is the
+# gate before merge; the release artifacts are built by release.yml on tags.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'tools/**'
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # The runner shell has no MSVC environment, and cc-rs (via copypasta's
+      # vswhom.cpp) plus rc.exe (the icon resource) need windows.h and the
+      # Windows SDK. Enter the VS dev shell and re-export the variables into
+      # GITHUB_ENV so the later steps inherit them.
+      - name: Set up MSVC environment
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments "-arch=x64" | Out-Null
+          "PATH", "INCLUDE", "LIB", "LIBPATH", "VCToolsInstallDir", "WindowsSdkDir", "WindowsSDKVersion" |
+            ForEach-Object {
+              $value = [Environment]::GetEnvironmentVariable($_)
+              if ($value) { "$_=$value" | Add-Content -Path $env:GITHUB_ENV }
+            }
+
+      - uses: ./.github/actions/setup-build
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
+
+      # Headless renderer tests plus the single-instance / config tests.
+      - name: cargo test
+        run: cargo test --release

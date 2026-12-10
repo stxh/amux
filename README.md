@@ -317,6 +317,22 @@ Reports every 120 frames, split by phase:
 `runs` is the number of glyph-run draw ops — the batching ratio is
 `glyphs / runs`.
 
+## Download
+
+Release builds are produced by CI for every tag (`.github/workflows/release.yml`):
+
+| Platform | Artifact |
+|----------|----------|
+| Windows x64 | `amux-<ver>-win64.msi` (per-user install, no UAC) or `-win64-portable.zip` |
+| Windows ARM64 | `amux-<ver>-win-arm64.msi` or `-win-arm64-portable.zip` |
+| macOS Apple Silicon | `amux-<ver>-macos-arm64.dmg` / `.zip` |
+| macOS Intel | `amux-<ver>-macos-x64.dmg` / `.zip` |
+| Linux x64 / ARM64 | `amux-<ver>-linux-x64.tar.gz` / `-linux-arm64.tar.gz` |
+
+The binaries are single-file: the Ghostty engine, the bundled fonts and the icon
+are linked in, so there is no runtime to install. Packaging details (signing,
+UPX, WiX, glibc floor) are in [`installer/README.md`](installer/README.md).
+
 ## Building
 
 ```bash

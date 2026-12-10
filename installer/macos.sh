@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# Builds the macOS release artifacts:
-#   dist/amux.app                       .app bundle (ad-hoc signed)
-#   dist/amux-<version>-macos.dmg        drag-to-Applications disk image
-#   dist/amux-<version>-macos.zip        the .app as a zip (keeps the signature)
+# Builds the macOS release artifacts for one architecture (arm64 or x64):
+#   dist/amux.app                             .app bundle (ad-hoc signed)
+#   dist/amux-<version>-macos-<arch>.dmg      drag-to-Applications disk image
+#   dist/amux-<version>-macos-<arch>.zip      the .app as a zip (keeps the signature)
 #
 # Run from the repository root (the script also works from elsewhere):
-#   bash installer/macos.sh             # build + package
-#   bash installer/macos.sh --no-build  # reuse target/release/amux
+#   bash installer/macos.sh                        # host architecture
+#   bash installer/macos.sh --target x86_64-apple-darwin   # Intel build from an Apple Silicon runner
+#   bash installer/macos.sh --no-build             # reuse the existing release binary
 #
-# Needs: macOS with Xcode Command Line Tools (sips / iconutil / hdiutil),
-# Rust, and Zig 0.15.2 — libghostty-vt-sys compiles the Ghostty engine with it.
+# Needs: macOS with Xcode Command Line Tools (sips / iconutil / hdiutil), Rust
+# (with the cross target installed when --target differs from the host), and
+# Zig 0.15.2 — libghostty-vt-sys compiles the Ghostty engine with it.
 #
 # The bundle is ad-hoc signed (`codesign -s -`) by default: enough to run it
 # locally, but Gatekeeper shows the usual "unidentified developer" prompt.
@@ -27,15 +29,19 @@ cd "$ROOT"
 
 # --- Arguments ---------------------------------------------------------------
 SKIP_BUILD=0
-for arg in "$@"; do
-  case "$arg" in
-    --no-build) SKIP_BUILD=1 ;;
+TARGET=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --no-build) SKIP_BUILD=1; shift ;;
+    --target)
+      [[ $# -ge 2 ]] || { echo "--target needs a triple" >&2; exit 2; }
+      TARGET="$2"; shift 2 ;;
     -h|--help)
       sed -n '2,25p' "$0"
       exit 0
       ;;
     *)
-      echo "unknown argument: $arg" >&2
+      echo "unknown argument: $1" >&2
       exit 2
       ;;
   esac
@@ -47,6 +53,31 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
+# --- Target / arch -----------------------------------------------------------
+# Xcode on Apple Silicon happily produces Intel binaries from the same runner,
+# so the single CI fleet covers both artifacts; --target only picks which one.
+case "$(uname -m)" in
+  arm64)  HOST_TRIPLE=aarch64-apple-darwin ;;
+  x86_64) HOST_TRIPLE=x86_64-apple-darwin ;;
+  *)      HOST_TRIPLE="" ;;
+esac
+if [[ -z "$TARGET" ]]; then
+  if [[ -z "$HOST_TRIPLE" ]]; then
+    echo "unsupported host architecture: $(uname -m)" >&2
+    exit 1
+  fi
+  TARGET="$HOST_TRIPLE"
+fi
+case "$TARGET" in
+  aarch64-apple-darwin) ARCH=arm64 ;;
+  x86_64-apple-darwin)  ARCH=x64 ;;
+  *)
+    echo "unsupported macOS target: $TARGET (expected aarch64-apple-darwin or x86_64-apple-darwin)" >&2
+    exit 1
+    ;;
+esac
+echo "building for $TARGET ($ARCH)"
+
 # --- Version -----------------------------------------------------------------
 VERSION="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
 if [[ -z "$VERSION" ]]; then
@@ -56,11 +87,17 @@ fi
 echo "amux version: $VERSION"
 
 # --- Release binary ----------------------------------------------------------
+# --target is always passed (even for the host) so the binary path is fixed.
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-  echo "cargo build --release …"
-  cargo build --release
+  echo "cargo build --release --target $TARGET …"
+  cargo build --release --target "$TARGET"
 fi
-BIN="target/release/amux"
+BIN="target/$TARGET/release/amux"
+# A plain `cargo build --release` writes target/release/amux without a triple,
+# which is what --no-build finds when the target is the host.
+if [[ "$SKIP_BUILD" -eq 1 && "$TARGET" == "$HOST_TRIPLE" && ! -x "$BIN" && -x "target/release/amux" ]]; then
+  BIN="target/release/amux"
+fi
 if [[ ! -x "$BIN" ]]; then
   echo "missing release binary: $BIN (run without --no-build)" >&2
   exit 1
@@ -116,21 +153,22 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 # --- Code signing ------------------------------------------------------------
-ADHOC_IDENTITY="-"
-CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-$ADHOC_IDENTITY}"
-echo "codesign (identity: $CODESIGN_IDENTITY) …"
-if [[ "$CODESIGN_IDENTITY" == "$ADHOC_IDENTITY" ]]; then
+IDENTITY="${CODESIGN_IDENTITY:--}"
+echo "codesign (identity: $IDENTITY) …"
+if [[ "$IDENTITY" == "-" ]]; then
   codesign --force --deep -s - "$APP"
 else
-  codesign --force --deep --options runtime --timestamp -s "$CODESIGN_IDENTITY" "$APP"
+  codesign --force --deep --options runtime --timestamp -s "$IDENTITY" "$APP"
 fi
 
 # --- Publish into dist/ ------------------------------------------------------
 mkdir -p dist
 rm -rf dist/amux.app
 cp -R "$APP" "dist/amux.app"
+ZIP="dist/amux-${VERSION}-macos-${ARCH}.zip"
 # ditto (not zip) keeps the code signature and resource forks intact.
-ditto -c -k --sequesterRsrc --keepParent "dist/amux.app" "dist/amux-${VERSION}-macos.zip"
+rm -f "$ZIP"
+ditto -c -k --sequesterRsrc --keepParent "dist/amux.app" "$ZIP"
 
 # --- Disk image --------------------------------------------------------------
 STAGE="$WORK/dmg"
@@ -138,11 +176,11 @@ mkdir -p "$STAGE"
 cp -R "$APP" "$STAGE/"
 # Symlink so the mounted image offers a drag-and-drop install into /Applications.
 ln -s /Applications "$STAGE/Applications"
-DMG="dist/amux-${VERSION}-macos.dmg"
+DMG="dist/amux-${VERSION}-macos-${ARCH}.dmg"
 rm -f "$DMG"
 hdiutil create -volname amux -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
 
 echo "built:"
-ls -1 dist/amux.app >/dev/null && echo "  dist/amux.app"
+echo "  dist/amux.app ($ARCH)"
 echo "  $DMG ($(du -h "$DMG" | cut -f1 | tr -d ' '))"
-echo "  dist/amux-${VERSION}-macos.zip"
+echo "  $ZIP"
