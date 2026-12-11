@@ -96,7 +96,12 @@ jobs:
     name: ${{ matrix.slug }}
     # One Apple Silicon fleet builds both columns: Xcode cross-compiles x86_64
     # and the zig build cross-compiles the Ghostty engine accordingly.
-    runs-on: macos-latest
+    #
+    # Pinned to macOS 15 (Xcode 16) rather than macos-latest: Zig 0.15.2, which
+    # ghostty's build.zig.zon requires, cannot link against the macOS 26 SDK
+    # (`undefined symbol: __availability_version_check` from its bundled
+    # libSystem stubs).
+    runs-on: macos-15
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -147,7 +152,7 @@ jobs:
         include:
           - slug: linux-x64
             target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - slug: linux-arm64
             target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm

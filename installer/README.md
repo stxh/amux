@@ -72,6 +72,29 @@ powershell -ExecutionPolicy Bypass -File installer\package.ps1 -Arch arm64  # AR
 `rustup target add aarch64-pc-windows-msvc`；`libghostty-vt-sys` 那边由 zig 交叉编译，
 不需要额外处理。UPX 不支持 ARM64 PE，那一版永远按未压缩的 exe 打包。
 
+### Zig 版本和 MSVC STL 的关系（CI 的补丁）
+
+`libghostty-vt-sys` 只能跑 Zig 0.15.2（ghostty 的 `build.zig.zon` 写死，0.16/0.17
+会被 `requireZig` 直接拒绝），而 0.15.2 内置的 Clang 是 20.1。GitHub runner 上的
+MSVC 工具集是持续更新到最新 servising 版本，其 STL 的 `yvals_core.h` 里有
+STL1000 检查，要求 Clang 22+：
+
+```
+error STL1000: Unexpected compiler version, expected Clang 22 or newer.
+```
+
+于是 Ghostty 的 C++ 依赖（simdutf、highway）编不过。解决办法不是在 CI 上换工具集
+（zig 只认通过 vswhere 检测到的最新工具集，并不会读 vcvars 设置的 INCLUDE 环境变量，
+换旧工具集无效），而是在 `setup-build` action 里给这两个依赖加一个 STL 官方留的口子：
+
+```zig
+lib.root_module.addCMacro("_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", "1");
+```
+
+`_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH` 是 Microsoft 给非支持编译器（比如较旧的
+CUDA 工具链）用的开关，定义了就直接跳过 STL1000 检查。这一步只作用于 Windows 和
+vendored Ghostty 那一份 checkout（SHA 固定，所以补丁能一直应用）。
+
 ## 安装包设计要点
 
 - **没有安装向导**：WixUI 预置的向导（Minimal / InstallDir / Advanced / ProgressOnly）都
@@ -177,9 +200,9 @@ bash installer/linux.sh --target aarch64-unknown-linux-gnu
 |-----|--------|------|
 | `windows-x64` | `windows-latest` | `amux-<ver>-win64.msi`、`-win64-portable.zip`（UPX 压缩） |
 | `windows-arm64` | `windows-latest` | `amux-<ver>-win-arm64.msi`、`-win-arm64-portable.zip`（ARM64 不支持 UPX） |
-| `macos-arm64` | `macos-latest` | `amux-<ver>-macos-arm64.dmg` / `.zip` |
-| `macos-x64` | `macos-latest` | `amux-<ver>-macos-x64.dmg` / `.zip`（交叉编译） |
-| `linux-x64` | `ubuntu-latest` | `amux-<ver>-linux-x64.tar.gz` |
+| `macos-arm64` | `macos-15` | `amux-<ver>-macos-arm64.dmg` / `.zip` |
+| `macos-x64` | `macos-15` | `amux-<ver>-macos-x64.dmg` / `.zip`（交叉编译） |
+| `linux-x64` | `ubuntu-24.04` | `amux-<ver>-linux-x64.tar.gz` |
 | `linux-arm64` | `ubuntu-24.04-arm` | `amux-<ver>-linux-arm64.tar.gz` |
 
 每个 job 都会克隆 pinned 的 Ghostty 源码（`--filter=blob:none`，按 OS + commit 缓存）、
@@ -189,14 +212,22 @@ installer 脚本。`release` job 汇总所有 artifact、生成 `SHA256SUMS.txt`
 
 几个注意点：
 
+- Windows 两个 job 都靠 `setup-build` 里那处 `_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH`
+  补丁才能编译 Ghostty 的 C++ 依赖（原因见上面“Zig 版本和 MSVC STL 的关系”），WiX 用
+  `dotnet tool install --global wix` 装 5.0.2，UPX 用 choco 装。
 - `windows-arm64` 是 x64 runner 上交叉编译：`package.ps1` 用 `vcvars -arch=arm64`
   切到 ARM64 交叉工具链，runner 自带（`aarch64-pc-windows-msvc` 由 rustup 装）。
   zig 交叉编 Ghostty 到 `aarch64-windows-msvc` 需要完整的 ARM64 CRT（`VC.Tools.ARM64`
   组件）；本地机器上只装了部分 ARM64 文件时，`zig cc -target aarch64-windows-msvc`
   会报 `failed to find libc installation`，装齐该组件即可。
+- macOS job 固定在 `macos-15`，而不是 `macos-latest`：后者现在是 macOS 26（Xcode 26），
+  其 SDK 的 libSystem 与 Zig 0.15.2 自带的 stub 不匹配，链接会报
+  `undefined symbol: __availability_version_check`。
 - `macos-x64` 用同一个 Apple Silicon runner 交叉编译；Xcode 和 zig 都能直接出 Intel 产物。
 - `linux-arm64` 用 GitHub 的 ARM runner 原生构建，而不是在 x64 上交叉：wayland /
   xkbcommon / fontconfig 走 pkg-config，交叉 sysroot 很难配平。私有仓库取消该 runner
   的话，去掉矩阵里这一项，或换成 `runs-on: ubuntu-latest` 再自行搭 aarch64 sysroot。
+- `ubuntu-24.04` / `ubuntu-24.04-arm` 是显式固定的（不用 `ubuntu-latest`），这样
+  tarball 链接的 glibc 下限可预期；`macos-15` 同理。
 - Ghostty 源码克隆和 Zig package cache 都是纯缓存：第一次运行要下载 Ghostty 和 Zig 的
   依赖，之后命中缓存后构建基本不依赖网络。
