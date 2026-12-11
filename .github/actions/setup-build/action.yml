@@ -107,4 +107,9 @@ runs:
         if ! grep -q '_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH' pkg/highway/build.zig; then
           sed -i "/^    lib\.linkLibC();/a\\    $macro" pkg/highway/build.zig
         fi
-        grep -n '_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH' pkg/simdutf/build.zig pkg/highway/build.zig
+        # Ghostty's own SIMD C++ (src/simd/*.cpp) includes the STL too; its
+        # flags list lives in SharedDeps.addSimd.
+        if ! grep -q '_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH' src/build/SharedDeps.zig; then
+          sed -i '/^        \/\/ Disable ubsan for Windows C\/C++ objects/i\        try flags.append(b.allocator, "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH=1");' src/build/SharedDeps.zig
+        fi
+        grep -n '_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH' pkg/simdutf/build.zig pkg/highway/build.zig src/build/SharedDeps.zig
