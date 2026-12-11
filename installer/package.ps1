@@ -66,6 +66,30 @@ if ($vswhere -and (Test-Path $vswhere)) {
     Write-Warning "找不到 vswhere.exe，假设当前 shell 已有 MSVC 环境"
 }
 
+# --- Linker for cross builds -------------------------------------------------
+# When the target arch differs from the host, rustc's own MSVC tool discovery
+# can miss the cross toolchain and fall back to the first `link.exe` on PATH —
+# Git for Windows ships a Unix `link` under usr\bin that then gets picked and
+# fails with "returned an unexpected error". Point cargo at the MSVC linker
+# explicitly. link.exe is arch-agnostic for its output (it honours the
+# /machine:ARM64 rustc passes); prefer the cross toolchain's copy when the
+# image has VC.Tools.ARM64 installed, otherwise use the host one.
+if ($crossBuilding) {
+    $linkerCandidates = @()
+    if ($env:VCToolsInstallDir) {
+        $linkerCandidates += Join-Path $env:VCToolsInstallDir "bin\HostX64\$Arch\link.exe"
+        $linkerCandidates += Join-Path $env:VCToolsInstallDir "bin\HostX64\$hostArch\link.exe"
+    }
+    $linker = $linkerCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+    if ($linker) {
+        $linkerVar = "CARGO_TARGET_" + ($rustTarget -replace '-', '_').ToUpper() + "_LINKER"
+        Set-Item -Path "env:$linkerVar" -Value $linker
+        Write-Host "linker for ${rustTarget}: $linker"
+    } else {
+        Write-Warning "找不到 MSVC 的 link.exe（VCToolsInstallDir=$env:VCToolsInstallDir），rustc 可能选到 Git 自带的 link"
+    }
+}
+
 # --- Release binary ----------------------------------------------------------
 & cargo @cargoArgs
 if ($LASTEXITCODE -ne 0) { throw "cargo $($cargoArgs -join ' ') 失败" }

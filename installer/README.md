@@ -220,6 +220,11 @@ installer 脚本。`release` job 汇总所有 artifact、生成 `SHA256SUMS.txt`
   zig 交叉编 Ghostty 到 `aarch64-windows-msvc` 需要完整的 ARM64 CRT（`VC.Tools.ARM64`
   组件）；本地机器上只装了部分 ARM64 文件时，`zig cc -target aarch64-windows-msvc`
   会报 `failed to find libc installation`，装齐该组件即可。
+- 交叉构建时 `package.ps1` 还会把 `CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER`
+  显式指向 MSVC 的 `link.exe`。不设的话 rustc 的 MSVC 工具探测有时会错过交叉工具链，
+  退回到 PATH 里第一个 `link.exe` —— Git for Windows 的 `usr\bin\link.exe` 是个 Unix
+  `link`，会以 “returned an unexpected error” 失败。优先用 `HostX64\arm64`，
+  镜像没装 ARM64 工具时退回 `HostX64\x64`（link.exe 按 `/machine:ARM64` 输出）。
 - macOS job 固定在 `macos-15`，而不是 `macos-latest`：后者现在是 macOS 26（Xcode 26），
   其 SDK 的 libSystem 与 Zig 0.15.2 自带的 stub 不匹配，链接会报
   `undefined symbol: __availability_version_check`。
